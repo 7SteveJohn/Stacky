@@ -19,10 +19,9 @@ from desktop_widgets import (BaseDesktopWidgetWindow, MARGIN_SHADOW,
 from icon_utils import get_app_icon_pixmap
 from widgets import safe_launch_target
 
-_SHORT = {"earbuds_oppo": "OPPO", "headset_mchose": "迈从", "mouse_atk": "ATK",
-          "mouse_g502": "G502", "keyboard_akko": "Akko"}
-
-_AUDIO_KEYS = {"earbuds_oppo", "headset_mchose"}
+def _short_device_label(row: Dict) -> str:
+    label = str(row.get("label") or "外设").strip()
+    return label[:6] if len(label) > 6 else label
 
 _SCENE_RULES: List[Tuple[str, set, set]] = [
     ("游戏",
@@ -85,7 +84,7 @@ def detect_desktop_context(battery_rows: Optional[List[Dict]] = None,
 
     rows = list(battery_rows or [])
     audio_online = any(
-        r.get("key") in _AUDIO_KEYS and (r.get("percent") is not None or r.get("wired"))
+        r.get("kind") == "耳机" and (r.get("percent") is not None or r.get("wired"))
         for r in rows
     )
     if audio_online:
@@ -461,14 +460,14 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         if self._page == 0:
             if low_rows:
                 first = low_rows[0]
-                short = _SHORT.get(first.get("key"), first.get("label", "")[:4])
+                short = _short_device_label(first)
                 pct = first.get("percent")
                 label = (f"● {short} {pct}%" if len(low_rows) == 1 and pct is not None
                          else f"● {len(low_rows)} 台低电")
                 self.sub.setText(label)
                 self.sub.setStyleSheet(sub_warn)
             else:
-                self.sub.setText(ctx.get("subtitle", ""))
+                self.sub.setText("近 7 天常用")
                 self.sub.setStyleSheet(sub_muted)
         else:
             online = sum(1 for r in self._battery_rows
@@ -584,10 +583,7 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self._context = detect_desktop_context(self._battery_rows)
         self._update_header()
         self._relayout()
-        picks = usage_tracker.recommend(
-            self._items, self._limit,
-            boost_categories=self._context.get("boost_categories"),
-        )
+        picks = usage_tracker.recommend_weekly(self._items, self._limit)
         max_w = getattr(self, "_name_w", 64)
         for i, button in enumerate(self.buttons):
             if i < len(picks):

@@ -191,6 +191,140 @@ def recommend(items, limit: int = 8, now: float = None,
     return [item for _, _, item in rows[:limit]]
 
 
+_DOC_EXTS = {
+    ".txt", ".md", ".log", ".ini", ".cfg", ".json", ".yaml", ".yml", ".xml",
+    ".csv", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".png", ".jpg", ".jpeg", ".webp",
+    ".gif", ".bmp", ".mp3", ".wav", ".flac", ".mp4", ".mkv", ".avi",
+}
+
+_NOISE_APP_KEYWORDS = (
+    "uninstall", "uninst", "hibit uninstaller", "geek uninstaller",
+    "mchose hub", "akko cloud", "akko hub", "vxe hub", "atk hub",
+)
+
+_LEISURE_FOLDER_KEYWORDS = ("游戏", "影音", "娱乐", "音乐", "视频", "加速", "game", "media")
+_LEISURE_APP_KEYWORDS = (
+    "steam", "wegame", "epic", "battle.net", "origin", "ea app", "ubisoft",
+    "counter-strike", "cs2", "csgo", "valorant", "league of legends", "genshin",
+    "yuanshen", "starrail", "minecraft", "mumu", "bluestacks",
+    "qqmusic", "qq音乐", "cloudmusic", "网易云音乐", "spotify", "kugou", "kuwo",
+    "bilibili", "哔哩哔哩", "potplayer", "vlc", "iqiyi", "youku", "douyin", "抖音",
+)
+
+_LNK_TARGET_CACHE = {}
+
+
+def _resolve_lnk_target(path: str) -> str:
+    """轻量解析 .lnk 快捷方式指向的真实目标路径（带进程内缓存），用于跨快捷方式去重。"""
+    low = (path or "").lower()
+    if not low.endswith(".lnk"):
+        return ""
+    if low in _LNK_TARGET_CACHE:
+        return _LNK_TARGET_CACHE[low]
+    target = ""
+    if os.name == "nt" and os.path.isfile(path):
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(4096)
+            # 轻量二进制扫描本地 exe 路径，避免在任意线程初始化 COM
+            import re
+            m = re.search(rb"[A-Za-z]:\\[^\x00\r\n\"<>|*?]+?\.exe", raw, re.IGNORECASE)
+            if m:
+                target = m.group(0).decode("ascii", errors="ignore").strip().lower()
+        except Exception:
+            target = ""
+    _LNK_TARGET_CACHE[low] = target
+    return target
+
+
+def _is_recommendable_app(item: dict) -> bool:
+    """过滤散落文档（.txt/.pdf 等）与一次性卸载/驱动工具，只推荐真正的应用与游戏。"""
+    path = str(item.get("path") or "").strip()
+    if not path:
+        return False
+    name = str(item.get("name") or os.path.basename(path)).strip().lower()
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _DOC_EXTS:
+        return False
+    if any(k in name for k in _NOISE_APP_KEYWORDS):
+        return False
+    return True
+
+
+def _dedupe_key(item: dict) -> str:
+    """将指向同一主程序的多个快捷方式（如 Chrome 与 Google Chrome）归并去重。"""
+    path = str(item.get("path") or "")
+    target = _resolve_lnk_target(path)
+    if target:
+        return "exe:" + os.path.normcase(os.path.normpath(target))
+    name = str(item.get("name") or os.path.splitext(os.path.basename(path))[0]).strip().lower()
+    if name in ("chrome", "google chrome"):
+        return "app:google chrome"
+    if name in ("edge", "microsoft edge"):
+        return "app:microsoft edge"
+    return "path:" + _key(path)
+
+
+def _scene_group(item: dict) -> int:
+    """场景分组：0 = 办公 / 效率 / 通讯 / 浏览器 / 开发（前排）；1 = 影音 / 消遣 / 游戏（后排）。"""
+    folder = str(item.get("folder") or "").lower()
+    name = str(item.get("name") or "").lower()
+    path = str(item.get("path") or "").lower()
+    target = _resolve_lnk_target(path)
+    hay = f"{name} {os.path.basename(path)} {os.path.basename(target)}"
+    if any(k in folder for k in _LEISURE_FOLDER_KEYWORDS):
+        return 1
+    if any(k in hay for k in _LEISURE_APP_KEYWORDS):
+        return 1
+    return 0
+
+
+def weekly_score(path: str, now: float = None) -> float:
+    """近 7 天稳定全局习惯分（按 7 天半衰，不受单小时时段波动剧烈跳变）。"""
+    if not path:
+        return 0.0
+    entry = _load().get(_key(path))
+    if not isinstance(entry, dict):
+        return 0.0
+    now = now or time.time()
+    g, _ = _current_values(entry, now)
+    return g
+
+
+def recommend_weekly(items, limit: int = 8, now: float = None):
+    """近 7 天稳定分层推荐：
+    1. 过滤一次性散落文档与卸载工具，排除「不再推荐」项；
+    2. 跨快捷方式去重（同一软件只留一个入口，分值合并）；
+    3. 选出近 7 天最高频的 Top N 应用，按「前排办公/效率 → 后排影音/消遣/游戏」稳定排布。
+    """
+    now = now or time.time()
+    data = _load()
+    merged = {}
+    for idx, item in enumerate(items or []):
+        if not _is_recommendable_app(item):
+            continue
+        path = item.get("path", "")
+        entry = data.get(_key(path))
+        if isinstance(entry, dict) and entry.get("dismissed"):
+            continue
+        sc = weekly_score(path, now)
+        dk = _dedupe_key(item)
+        prev = merged.get(dk)
+        if prev is None:
+            merged[dk] = [sc, idx, item]
+        else:
+            prev[0] += sc
+            if sc > weekly_score(prev[2].get("path", ""), now):
+                prev[2] = item
+
+    ranked = sorted(merged.values(), key=lambda r: (-r[0], r[1]))
+    top = ranked[:limit]
+    # 稳定分层：前排办公/效率/通讯，后排影音/消遣/游戏；组内按本周频率降序
+    top.sort(key=lambda r: (_scene_group(r[2]), -r[0], r[1]))
+    return [r[2] for r in top]
+
+
 def dismiss_recommend(path: str):
     """用户明确「不再推荐」：在现有统计条目上打标记，不新增文件。"""
     if not path:
