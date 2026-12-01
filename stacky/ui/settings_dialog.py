@@ -2173,6 +2173,13 @@ class SettingsDialog(CenteredDialog):
                 self.chk_media_lyrics.setChecked(bool(media_cfg.get("show_lyrics", True)))
 
             ev_cfg = self.config_manager.get_everything_config()
+            if hasattr(self, "chk_home_cards"):
+                hc_cfg = self.config_manager.get_home_cards_config()
+                self.chk_home_cards.setChecked(bool(hc_cfg.get("enabled", True)))
+                if hasattr(self, "chk_taskbar_battery"):
+                    self.chk_taskbar_battery.setChecked(bool(hc_cfg.get("taskbar_battery_enabled", True)))
+                if hasattr(self, "chk_standalone_battery"):
+                    self.chk_standalone_battery.setChecked(bool(hc_cfg.get("standalone_battery", False)))
             if hasattr(self, "chk_everything_widget"):
                 self.chk_everything_widget.setChecked(bool(ev_cfg.get("enabled", True)))
             if hasattr(self, "combo_everything_size"):
@@ -2305,6 +2312,39 @@ class SettingsDialog(CenteredDialog):
         title = QLabel("小组件")
         title.setObjectName("pageTitle")
         box.addWidget(title)
+
+        # 0-a. 推荐卡片与外设电量
+        hc_cfg = self.config_manager.get_home_cards_config()
+        hc_card = SettingsCard("推荐卡片与外设电量", page)
+
+        self.chk_home_cards = ToggleSwitch()
+        self.chk_home_cards.setChecked(bool(hc_cfg.get("enabled", True)))
+        hc_card.add_row(
+            "桌面推荐卡片",
+            "双页堆叠呈现时段常用推荐与外设电量",
+            self.chk_home_cards,
+        )
+
+        hc_card.add_divider()
+
+        self.chk_taskbar_battery = ToggleSwitch()
+        self.chk_taskbar_battery.setChecked(bool(hc_cfg.get("taskbar_battery_enabled", True)))
+        hc_card.add_row(
+            "任务栏外设电量条",
+            "无兼容外设时自动隐藏；支持全品牌蓝牙 · 罗技 2.4G · Akko / ATK / VXE / VGN / 迈从 / 猛犸等",
+            self.chk_taskbar_battery,
+        )
+
+        hc_card.add_divider()
+
+        self.chk_standalone_battery = ToggleSwitch()
+        self.chk_standalone_battery.setChecked(bool(hc_cfg.get("standalone_battery", False)))
+        hc_card.add_row(
+            "拆分独立外设电量卡",
+            "在桌面单独展开一张外设电量小组件",
+            self.chk_standalone_battery,
+        )
+        box.addWidget(hc_card)
 
         # 0. 文件中转站
         shelf_card = SettingsCard("文件中转站", page)
@@ -3079,6 +3119,24 @@ class SettingsDialog(CenteredDialog):
             media_cfg["size"] = self.combo_media_size.currentData()
             media_cfg["show_lyrics"] = self.chk_media_lyrics.isChecked()
             self.config_manager.set_media_config(media_cfg)
+
+        if hasattr(self, "chk_home_cards"):
+            hc_on = self.chk_home_cards.isChecked()
+            tb_on = self.chk_taskbar_battery.isChecked() if hasattr(self, "chk_taskbar_battery") else True
+            sb_on = self.chk_standalone_battery.isChecked() if hasattr(self, "chk_standalone_battery") else False
+            if self.window_manager is not None:
+                if hasattr(self.window_manager, "set_home_cards_enabled"):
+                    self.window_manager.set_home_cards_enabled(hc_on)
+                if hasattr(self.window_manager, "set_taskbar_battery_enabled"):
+                    self.window_manager.set_taskbar_battery_enabled(tb_on)
+                if hasattr(self.window_manager, "set_standalone_battery_enabled"):
+                    self.window_manager.set_standalone_battery_enabled(sb_on)
+            else:
+                hc_cfg = self.config_manager.get_home_cards_config()
+                hc_cfg["enabled"] = hc_on
+                hc_cfg["taskbar_battery_enabled"] = tb_on
+                hc_cfg["standalone_battery"] = sb_on
+                self.config_manager.set_home_cards_config(hc_cfg)
 
         if hasattr(self, "chk_everything_widget"):
             ev_cfg = self.config_manager.get_everything_config()

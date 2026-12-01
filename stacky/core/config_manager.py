@@ -104,6 +104,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "suggest_slots": 8,
         "battery_low": 20,
         "standalone_battery": False,      # 默认合入建议卡第 2 页，按需可拆分独立电量卡
+        "taskbar_battery_enabled": True,  # 在 Windows 任务栏托盘区左侧显示极简外设电量条
+        "taskbar_battery_keys": [],       # 勾选固定显示的外设 key 列表（空表示默认展示全部在线外设）
+        "taskbar_battery_offset_x": 0,    # 任务栏电量条水平微调偏移量
         "locked": False,
         "suggest_pos": None,              # 用户拖动后写入，画布基准坐标
         "battery_pos": None,

@@ -477,7 +477,7 @@ def main():
 
     act_auto = tray_menu.addAction("自动优化布局")
     act_auto.setCheckable(True)
-    act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", True)))
+    act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", False)))
     act_auto.triggered.connect(
         lambda checked: config_mgr.set("layout_auto_optimize", bool(checked)))
 
@@ -493,16 +493,37 @@ def main():
     act_home.triggered.connect(
         lambda checked: window_mgr.set_home_cards_enabled(bool(checked)))
 
+    act_tb_bat = tray_menu.addAction("任务栏外设电量")
+    act_tb_bat.setCheckable(True)
+    act_tb_bat.setChecked(bool(config_mgr.get_home_cards_config().get("taskbar_battery_enabled", True)))
+    act_tb_bat.triggered.connect(
+        lambda checked: window_mgr.set_taskbar_battery_enabled(bool(checked)))
+
     act_shelf = tray_menu.addAction("文件中转站")
     act_shelf.setCheckable(True)
     act_shelf.setChecked(bool(config_mgr.get_file_shelf_config().get("enabled", True)))
     act_shelf.triggered.connect(window_mgr.toggle_file_shelf)
 
+    def _update_tray_battery_tooltip(rows):
+        lines = ["Stacky 灵叠"]
+        for r in (rows or [])[:5]:
+            pct = r.get("percent")
+            if pct is not None:
+                mark = "（低电）" if r.get("low") else ""
+                lines.append(f"{r.get('label', '外设')}: {int(pct)}%{mark}")
+            elif r.get("wired"):
+                lines.append(f"{r.get('label', '外设')}: 有线")
+        tray.setToolTip("\n".join(lines))
+
+    window_mgr._tray_battery_cb = _update_tray_battery_tooltip
+
     def _refresh_tray_menu_state():
         act_shelf.setChecked(bool(config_mgr.get_file_shelf_config().get("enabled", True)))
-        act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", True)))
+        act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", False)))
         act_freq.setChecked(bool(config_mgr.get("frequent_first", True)))
-        act_home.setChecked(bool(config_mgr.get_home_cards_config().get("enabled", True)))
+        hc_cfg = config_mgr.get_home_cards_config()
+        act_home.setChecked(bool(hc_cfg.get("enabled", True)))
+        act_tb_bat.setChecked(bool(hc_cfg.get("taskbar_battery_enabled", True)))
         if hasattr(ui_kit, "menu_qss"):
             tray_menu.setStyleSheet(ui_kit.menu_qss(config_mgr.get("theme", "dark")))
 

@@ -2934,8 +2934,9 @@ class BigFolderWindowManager:
         if ev_cfg.get("enabled", True):
             self.init_everything_widget(ev_cfg)
 
-        # 8. 桌面模式三件套：独立建议卡片、右下角外设电量、二态 Dock
+        # 8. 桌面模式三件套：独立建议卡片、任务栏外设电量条、外设电量采集
         self._init_home_cards()
+        self._init_taskbar_battery()
         self._start_battery_feed()
         self._init_launch_refresh()
 
@@ -3041,6 +3042,12 @@ class BigFolderWindowManager:
             w = getattr(self, attr, None)
             if w is not None:
                 self._apply_widget_glass(w, eff_r, eff_op, eff_theme)
+        tb = getattr(self, "taskbar_battery", None)
+        if tb is not None:
+            try:
+                tb.set_theme(eff_theme, eff_op)
+            except Exception:
+                pass
 
     def _sync_glass_if_changed(self):
         s = getattr(self, "layout_scale", 1.0) or 1.0
@@ -3512,6 +3519,60 @@ class BigFolderWindowManager:
         elif panel is not None:
             panel.hide()
 
+    def _init_taskbar_battery(self):
+        """初始化与大文件夹视觉一致的任务栏外设电量条。"""
+        cfg = self.config_manager.get_home_cards_config()
+        if not cfg.get("taskbar_battery_enabled", True):
+            return
+        app = QApplication.instance()
+        if app is not None and app.platformName() == "offscreen":
+            return
+        if getattr(self, "taskbar_battery", None) is not None:
+            return
+        try:
+            from taskbar_battery import TaskbarBatteryBar
+            bar = TaskbarBatteryBar(config_manager=self.config_manager)
+            bar.selection_changed.connect(self._save_taskbar_battery_keys)
+            bar.offset_changed.connect(self._save_taskbar_battery_offset)
+            bar.lock_changed.connect(self._save_taskbar_battery_locked)
+            bar.refresh_requested.connect(self._refresh_battery)
+            bar.hide_requested.connect(lambda: self.set_taskbar_battery_enabled(False))
+            last_rows = getattr(self, "_last_battery_rows", None)
+            if last_rows:
+                bar.set_rows(last_rows)
+            bar.start()
+            self.taskbar_battery = bar
+        except Exception as e:
+            print(f"[TaskbarBattery] init skipped: {e}")
+
+    def _save_taskbar_battery_keys(self, keys: list):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["taskbar_battery_keys"] = [str(k) for k in (keys or [])]
+        self.config_manager.set_home_cards_config(cfg)
+
+    def _save_taskbar_battery_offset(self, offset_x: int):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["taskbar_battery_offset_x"] = int(offset_x)
+        self.config_manager.set_home_cards_config(cfg)
+
+    def _save_taskbar_battery_locked(self, locked: bool):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["taskbar_battery_locked"] = bool(locked)
+        self.config_manager.set_home_cards_config(cfg)
+
+    def set_taskbar_battery_enabled(self, enabled: bool):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["taskbar_battery_enabled"] = bool(enabled)
+        self.config_manager.set_home_cards_config(cfg)
+        tb = getattr(self, "taskbar_battery", None)
+        if enabled:
+            if tb is None:
+                self._init_taskbar_battery()
+            else:
+                tb.start()
+        elif tb is not None:
+            tb.stop()
+
     def set_home_cards_enabled(self, enabled: bool):
         cfg = self.config_manager.get_home_cards_config()
         cfg["enabled"] = bool(enabled)
@@ -3605,6 +3666,15 @@ class BigFolderWindowManager:
         panel = getattr(self, "battery_panel", None)
         if panel is not None:
             panel.set_rows(self._last_battery_rows)
+        tb = getattr(self, "taskbar_battery", None)
+        if tb is not None:
+            tb.set_rows(self._last_battery_rows)
+        tray_cb = getattr(self, "_tray_battery_cb", None)
+        if callable(tray_cb):
+            try:
+                tray_cb(self._last_battery_rows)
+            except Exception:
+                pass
         self._refresh_frequent_first()
 
     # --- 位置回写：显示坐标反算回布局画布 ---
@@ -4629,6 +4699,15 @@ class BigFolderWindowManager:
             except Exception:
                 pass
             self._frequent_refresh_timer = None
+
+        tb = getattr(self, "taskbar_battery", None)
+        if tb is not None:
+            try:
+                tb.stop()
+                tb.close()
+            except Exception:
+                pass
+            self.taskbar_battery = None
 
         if getattr(self, "_clamp_timer", None) is not None:
             try:

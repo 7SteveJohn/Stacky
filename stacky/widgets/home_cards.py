@@ -308,6 +308,7 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self._name_len = 7
         self._page = 0  # 0: 此刻建议, 1: 外设电量
         self._battery_rows: List[Dict] = []
+        self._battery_loaded = False
         self._last_wheel_ts = 0.0
         self._context: Dict = detect_desktop_context([])
 
@@ -344,6 +345,9 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self._battery_bars: List[_BatteryBarRow] = []
         for _ in range(5):
             self._battery_bars.append(_BatteryBarRow(self._battery_layer))
+        self._battery_empty = QLabel("未检测到蓝牙或无线外设", self._battery_layer)
+        self._battery_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._battery_empty.hide()
         self._battery_layer.hide()
 
         # 右侧极细 2 点页码指示器
@@ -385,6 +389,13 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         row_h = max(22, (bh - 6) // 5)
         for i, bar in enumerate(self._battery_bars):
             bar.setGeometry(0, i * row_h, bw, max(20, row_h - 2))
+        if hasattr(self, "_battery_empty") and self._battery_empty is not None:
+            self._battery_empty.setGeometry(0, 0, bw, bh)
+            is_light_e = (getattr(self, "theme", "dark") == "light")
+            c_e = "rgba(15,23,42,0.48)" if is_light_e else "rgba(255,255,255,0.46)"
+            self._battery_empty.setStyleSheet(
+                f"color:{c_e};font-size:12px;font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;background:transparent;"
+            )
 
         # 右侧极简 2 点指示器
         is_light = (getattr(self, "theme", "dark") == "light")
@@ -468,6 +479,9 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
             elif self._battery_rows:
                 self.sub.setText(f"{online} 台在线")
                 self.sub.setStyleSheet(sub_muted)
+            elif getattr(self, "_battery_loaded", False):
+                self.sub.setText("暂无外设")
+                self.sub.setStyleSheet(sub_muted)
             else:
                 self.sub.setText("读取中")
                 self.sub.setStyleSheet(sub_muted)
@@ -500,9 +514,14 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         event.accept()
 
     def set_battery_rows(self, rows: List[Dict]):
+        self._battery_loaded = True
         self._battery_rows = list(rows or [])
+        has_rows = bool(self._battery_rows)
         for i, bar in enumerate(self._battery_bars):
+            bar.setVisible(has_rows)
             bar.set_data(self._battery_rows[i] if i < len(self._battery_rows) else None)
+        if hasattr(self, "_battery_empty") and self._battery_empty is not None:
+            self._battery_empty.setVisible(not has_rows)
         self.refresh()
 
     def _apply_responsive_scale(self):
@@ -539,6 +558,19 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
                 self.manager.set_standalone_battery_enabled(act_split.isChecked())
 
         finish_widget_menu(self, menu, event.globalPos(), "home_cards", _handle)
+
+    def close_widget(self):
+        if self.config_manager is not None:
+            try:
+                cfg = self.config_manager.get_home_cards_config()
+                if cfg.get("enabled", True):
+                    cfg["enabled"] = False
+                    self.config_manager.set_home_cards_config(cfg)
+            except Exception:
+                pass
+        if self.manager is not None and getattr(self.manager, "home_cards", None) is self:
+            self.manager.home_cards = None
+        super().close_widget()
 
     def _dismiss(self, path: str):
         usage_tracker.dismiss_recommend(path)
@@ -672,6 +704,19 @@ class BatteryPanel(BaseDesktopWidgetWindow):
         self._relayout()
         self._place_resize_grip()
         self.update()
+
+    def close_widget(self):
+        if self.config_manager is not None:
+            try:
+                cfg = self.config_manager.get_home_cards_config()
+                if cfg.get("standalone_battery", False):
+                    cfg["standalone_battery"] = False
+                    self.config_manager.set_home_cards_config(cfg)
+            except Exception:
+                pass
+        if self.manager is not None and getattr(self.manager, "battery_panel", None) is self:
+            self.manager.battery_panel = None
+        super().close_widget()
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
