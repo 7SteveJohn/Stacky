@@ -12,9 +12,12 @@ from typing import Dict, List, Optional
 
 import battery_protocols as _proto
 
-# 进程内短时休眠缓冲（仅保留 90 秒内读到过且未明确断开的设备，容忍单次浅休眠丢包，不落盘）
+# 进程内短时休眠缓冲：
+# - 罗技 Lightspeed/Bolt (hidpp) 鼠标约 5 分钟不动即进入固件省电休眠，保留 15 分钟防止看视频/打字时凭空消失；
+# - 其余 2.4G 外设保留 90 秒，关机/断连后 1.5 分钟内自动干净消失。
 _LAST_GOOD: Dict[str, Dict] = {}
 _CACHE_TTL_SEC = 90
+_CACHE_TTL_HIDPP_SEC = 900
 
 
 def _is_generic_bt_role(name: str) -> bool:
@@ -98,7 +101,8 @@ def _finalize_rows(rows: Dict[str, Dict], low_threshold: int) -> List[Dict]:
             row["stale"] = True
 
     for key, cached in list(_LAST_GOOD.items()):
-        if now - cached.get("at", 0) > _CACHE_TTL_SEC or key in disconnected_bt:
+        ttl = _CACHE_TTL_HIDPP_SEC if cached.get("source") == "hidpp" else _CACHE_TTL_SEC
+        if now - cached.get("at", 0) > ttl or key in disconnected_bt:
             _LAST_GOOD.pop(key, None)
             continue
         if key not in rows:

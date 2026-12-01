@@ -3588,11 +3588,11 @@ class BigFolderWindowManager:
             panel.setVisible(bool(enabled and cfg.get("standalone_battery", False)))
 
     def _start_battery_feed(self):
-        """电量两阶段采集：先毫秒级快源首屏秒出，再后台单次探针补全接收器设备。"""
+        """原生多协议外设电量采集：每 60 秒静默刷新一次，休眠外设唤醒后自动秒现。"""
         self._battery_feed = _BatteryFeed()
         self._battery_feed.updated.connect(self._on_battery_rows)
         timer = QTimer(self._battery_feed)
-        timer.setInterval(5 * 60 * 1000)
+        timer.setInterval(60 * 1000)
         timer.timeout.connect(self._refresh_battery)
         timer.start()
         first = QTimer(self._battery_feed)
@@ -3606,16 +3606,10 @@ class BigFolderWindowManager:
         self._battery_busy = True
 
         def work():
-            from peripheral_battery import snapshot, snapshot_fast
+            from peripheral_battery import snapshot_fast
             low_th = int(self.config_manager.get_home_cards_config().get("battery_low", 20))
             try:
-                fast_rows = snapshot_fast(low_th)
-                if self._battery_feed is not None and fast_rows:
-                    self._battery_feed.updated.emit(fast_rows)
-            except Exception:
-                pass
-            try:
-                rows = snapshot(None, low_th, retry_probe=False)
+                rows = snapshot_fast(low_th)
             except Exception:
                 rows = []
             finally:
