@@ -1349,6 +1349,69 @@ def parse_dropped_mime_data(mime_data) -> Tuple[List[str], List[Dict[str, Any]]]
     return local_files, web_bookmarks
 
 
+def is_open_drop_target(item) -> bool:
+    """槽位是否是原生桌面里能「接住拖放并执行」的目标。
+
+    不认产品名、不列扩展名：只要有有效路径且不是目录即可。快捷方式、
+    可执行文件、脚本、文档、.url 等由 shell 的 open 动词决定最终行为，
+    ShellExecuteW 负责解析；目录留给它自己的「移入文件夹」语义。
+    """
+    if not isinstance(item, dict):
+        return False
+    p = (item.get("path") or "").strip().strip('"')
+    if not p:
+        return False
+    low = p.lower()
+    if low.startswith(("http://", "https://", "shell:", "steam:", "ms-", "file:")):
+        return True
+    real = resolve_actual_path(p)
+    if not real:
+        return False
+    return not os.path.isdir(real)
+
+
+def dropped_source_path(mime_data) -> str:
+    """被拖入的文件路径：内部图标取 payload，外部拖入取 urls。"""
+    if mime_data is None:
+        return ""
+    if mime_data.hasFormat(STACKY_ITEM_MIME):
+        try:
+            import json
+            payload = json.loads(bytes(mime_data.data(STACKY_ITEM_MIME)).decode("utf-8"))
+            src = (payload.get("item_data") or {}).get("path", "")
+            if src:
+                return src
+        except Exception:
+            pass
+    files, _ = parse_dropped_mime_data(mime_data)
+    return files[0] if files else ""
+
+
+def open_dropped_with_program(mime_data, target_item) -> bool:
+    """恢复原生桌面语义：把文件拖到某个图标上 = 交给 shell 用该目标打开它。
+
+    只接管 shell 可打开的非目录槽位；目录仍走收纳，自己拖自己不触发。
+    返回 True 表示这次拖放已被消费，调用方必须直接 return。
+    """
+    if not is_open_drop_target(target_item):
+        return False
+    src = dropped_source_path(mime_data)
+    if not src:
+        return False
+    target = resolve_actual_path((target_item.get("path") or "").strip().strip('"'))
+    source = resolve_actual_path(src)
+    if not target or not source:
+        return False
+    if os.path.normcase(os.path.abspath(target)) == os.path.normcase(os.path.abspath(source)):
+        return False
+    try:
+        res = ctypes.windll.shell32.ShellExecuteW(
+            None, "open", target, f'"{source}"', os.path.dirname(target) or None, 1)
+        return res > 32
+    except Exception:
+        return False
+
+
 def draw_bookmark_icon(url: str, title: str = "", size: int = 128) -> QPixmap:
     """
     Renders an ultra-luxurious system-style squircle icon for web bookmarks:
@@ -1785,41 +1848,35 @@ def get_ui_chevron_icon_path(hover: bool = False, light: bool = False) -> str:
 
 
 def draw_liquid_glass(painter, path, rect, radius, theme="dark"):
-    """在已填充底色的 squircle 上叠加折射带、顶部高光与菲涅尔双边缘。
+    """在已填充底色的 squircle 上叠加克制的顶部微弱漫反射与单层细腻边缘轮廓。
 
     纯矢量、不采样背景：桌面底层窗口截屏会截到自己而产生递归重影，
-    原生 DWM Acrylic 又会画出直角矩形背板，因此玻璃质感只做光学层。
+    原生 DWM Acrylic 又会画出直角矩形背板，因此玻璃质感只做极轻光学层。
     """
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setClipPath(path)
 
-    band = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
     if theme == "light":
-        band.setColorAt(0.0, QColor(255, 255, 255, 105))
-        band.setColorAt(0.22, QColor(255, 255, 255, 12))
-        band.setColorAt(0.55, QColor(255, 255, 255, 0))
-        band.setColorAt(0.85, QColor(255, 255, 255, 45))
-        band.setColorAt(1.0, QColor(255, 255, 255, 0))
-        hi = 170
+        top_alpha = 38
+        rim_color = QColor(255, 255, 255, 148)
+        inner_color = QColor(15, 23, 42, 14)
     else:
-        band.setColorAt(0.0, QColor(255, 255, 255, 70))
-        band.setColorAt(0.20, QColor(255, 255, 255, 8))
-        band.setColorAt(0.58, QColor(255, 255, 255, 0))
-        band.setColorAt(0.88, QColor(160, 190, 255, 32))
-        band.setColorAt(1.0, QColor(255, 255, 255, 0))
-        hi = 90
-    painter.fillRect(rect, band)
+        top_alpha = 16
+        rim_color = QColor(255, 255, 255, 34)
+        inner_color = QColor(0, 0, 0, 18)
 
-    top = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.35)
-    top.setColorAt(0.0, QColor(255, 255, 255, hi // 2))
+    # 极克制的顶部天光微弱漫反射（不斜向反光、不泛白糊字）
+    top_h = max(12.0, rect.height() * 0.20)
+    top = QLinearGradient(0, rect.top(), 0, rect.top() + top_h)
+    top.setColorAt(0.0, QColor(255, 255, 255, top_alpha))
     top.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.35), top)
+    painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), top_h), top)
     painter.restore()
 
-    painter.strokePath(path, QPen(QColor(255, 255, 255, hi), 1.0))
-    inner = create_squircle_path(rect.adjusted(2, 2, -2, -2), max(2.0, radius - 2.0))
-    painter.strokePath(inner, QPen(QColor(0, 0, 0, 22), 0.7))
+    painter.strokePath(path, QPen(rim_color, 1.0))
+    inner = create_squircle_path(rect.adjusted(1.5, 1.5, -1.5, -1.5), max(2.0, radius - 1.5))
+    painter.strokePath(inner, QPen(inner_color, 0.6))
 
 
 def render_squircle_card_with_shadow(
@@ -1906,8 +1963,8 @@ def render_squircle_card_with_shadow(
         grad.setColorAt(0.0, QColor(18, 19, 23, int(round(162 * op))))
         grad.setColorAt(1.0, QColor(8, 9, 11, int(round(168 * op))))
     else:
-        grad.setColorAt(0.0, QColor(38, 41, 48, int(round(158 * op))))
-        grad.setColorAt(1.0, QColor(24, 26, 31, int(round(164 * op))))
+        grad.setColorAt(0.0, QColor(36, 36, 39, int(round(162 * op))))
+        grad.setColorAt(1.0, QColor(28, 28, 31, int(round(168 * op))))
 
     p.fillPath(card_path, grad)
     draw_liquid_glass(p, card_path, rect, r, theme_key)

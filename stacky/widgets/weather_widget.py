@@ -781,11 +781,11 @@ class WeatherWidgetCard(QWidget):
             fill_top, fill_bottom = QColor(250, 251, 253, int(150 * op)), QColor(236, 239, 244, int(145 * op))
             text_pri, text_sec = QColor(15, 23, 42, 245), QColor(51, 65, 85, 220)
         elif self.theme in ("black", "oled"):
-            fill_top, fill_bottom = QColor(18, 19, 23, int(150 * op)), QColor(8, 9, 11, int(155 * op))
-            text_pri, text_sec = QColor(255, 255, 255, 245), QColor(210, 215, 230, 190)
+            fill_top, fill_bottom = QColor(16, 16, 18, int(152 * op)), QColor(8, 8, 10, int(158 * op))
+            text_pri, text_sec = QColor(246, 246, 248, 246), QColor(204, 204, 210, 196)
         else:
-            fill_top, fill_bottom = QColor(38, 41, 48, int(150 * op)), QColor(24, 26, 31, int(155 * op))
-            text_pri, text_sec = QColor(255, 255, 255, 245), QColor(210, 218, 235, 190)
+            fill_top, fill_bottom = QColor(36, 36, 39, int(152 * op)), QColor(28, 28, 31, int(158 * op))
+            text_pri, text_sec = QColor(246, 246, 248, 246), QColor(206, 206, 212, 196)
 
         if self.win is None:
             rect = QRect(0, 0, w, h)
@@ -870,23 +870,23 @@ class WeatherWidgetCard(QWidget):
             grad.setColorAt(0.0, QColor(250, 251, 253, int(150 * op)))
             grad.setColorAt(1.0, QColor(236, 239, 244, int(145 * op)))
             text_pri = QColor(15, 23, 42, 248)
-            text_sec = QColor(30, 41, 59, 224)
-            text_muted = QColor(71, 85, 105, 220)
-            divider_color = QColor(15, 23, 42, 26)
+            text_sec = QColor(51, 65, 85, 216)
+            text_muted = QColor(100, 116, 139, 210)
+            divider_color = QColor(15, 23, 42, 20)
         elif self.theme in ("black", "oled"):
-            grad.setColorAt(0.0, QColor(18, 19, 23, int(150 * op)))
-            grad.setColorAt(1.0, QColor(8, 9, 11, int(155 * op)))
-            text_pri = QColor(248, 250, 252, 248)
-            text_sec = QColor(215, 222, 238, 205)
-            text_muted = QColor(176, 188, 210, 196)
-            divider_color = QColor(255, 255, 255, 22)
+            grad.setColorAt(0.0, QColor(16, 16, 18, int(152 * op)))
+            grad.setColorAt(1.0, QColor(8, 8, 10, int(158 * op)))
+            text_pri = QColor(246, 246, 248, 248)
+            text_sec = QColor(206, 206, 212, 202)
+            text_muted = QColor(160, 160, 168, 186)
+            divider_color = QColor(255, 255, 255, 18)
         else:
-            grad.setColorAt(0.0, QColor(38, 41, 48, int(150 * op)))
-            grad.setColorAt(1.0, QColor(24, 26, 31, int(155 * op)))
-            text_pri = QColor(248, 250, 252, 248)
-            text_sec = QColor(215, 222, 240, 205)
-            text_muted = QColor(182, 194, 216, 196)
-            divider_color = QColor(255, 255, 255, 24)
+            grad.setColorAt(0.0, QColor(36, 36, 39, int(152 * op)))
+            grad.setColorAt(1.0, QColor(28, 28, 31, int(158 * op)))
+            text_pri = QColor(246, 246, 248, 248)
+            text_sec = QColor(210, 210, 216, 200)
+            text_muted = QColor(164, 164, 172, 184)
+            divider_color = QColor(255, 255, 255, 18)
 
         if self.win is None:
             painter.fillPath(squircle, grad)
@@ -918,7 +918,7 @@ class WeatherWidgetCard(QWidget):
         updated = _safe_str(data.get("updated_at"), "")
 
         weight_secondary = QFont.Weight.Medium if self.theme == "light" else QFont.Weight.Normal
-        feels_color = QColor(180, 83, 9, 235) if self.theme == "light" else QColor(251, 191, 36, 235)
+        feels_color = QColor(168, 92, 34, 220) if self.theme == "light" else QColor(232, 186, 114, 215)
 
         if use_wide:
             # 宽扁档（2x1）：左侧大数字温度 + 主矢量天气图标，右侧城市与状态，底部三段概览
@@ -979,50 +979,55 @@ class WeatherWidgetCard(QWidget):
             hours_data = data.get("hours") or []
             days_data = data.get("days") or []
 
-            painter.setFont(_wfont(11, QFont.Weight.DemiBold))
+            painter.setFont(_wfont(10, QFont.Weight.DemiBold))
             painter.setPen(text_pri)
             fm_head = painter.fontMetrics()
             max_head_w = max(60, w - 130)
             elided_loc = fm_head.elidedText(loc_str, Qt.TextElideMode.ElideRight, max_head_w)
             head_w = min(int(fm_head.horizontalAdvance(elided_loc)), max_head_w)
-            painter.drawText(QRect(20, 14, head_w + 2, 22),
+            painter.drawText(QRect(20, 12, head_w + 2, 20),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_loc)
 
             cx_chev = 20 + head_w + 9
-            painter.setPen(QPen(text_muted, 1.4, Qt.PenStyle.SolidLine,
+            painter.setPen(QPen(text_muted, 1.3, Qt.PenStyle.SolidLine,
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawLine(QPointF(cx_chev - 3, 23.5), QPointF(cx_chev, 26.5))
-            painter.drawLine(QPointF(cx_chev, 26.5), QPointF(cx_chev + 3, 23.5))
-            self._chevron_rect = QRect(14, 8, head_w + 28, 32)
+            painter.drawLine(QPointF(cx_chev - 3, 20.5), QPointF(cx_chev, 23.5))
+            painter.drawLine(QPointF(cx_chev, 23.5), QPointF(cx_chev + 3, 20.5))
+            self._chevron_rect = QRect(14, 6, head_w + 28, 30)
 
             painter.setFont(_wfont(9, weight_secondary))
             painter.setPen(text_sec)
-            painter.drawText(QRect(w - 104, 14, 84, 22),
+            painter.drawText(QRect(w - 104, 12, 84, 20),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cond)
 
-            painter.setFont(_wfont(38, QFont.Weight.Light, display=True))
+            painter.setFont(_wfont(36, QFont.Weight.Light, display=True))
             painter.setPen(text_pri)
             fm_big = painter.fontMetrics()
             big_w = fm_big.horizontalAdvance(temp_str)
-            painter.drawText(QRect(18, 38, 128, 56),
+            painter.drawText(QRect(18, 34, 124, 52),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, temp_str)
 
             # 主天气矢量图标嵌在温度与右侧高低温之间，呼吸感充沛且绝不压字
             hero_x = 18 + big_w + 6
-            if hero_x + 36 <= w - 88:
-                draw_weather_icon(painter, QRectF(hero_x, 47, 38, 38), icon, text_pri)
+            if hero_x + 34 <= w - 88:
+                draw_weather_icon(painter, QRectF(hero_x, 42, 36, 36), icon, text_pri)
 
+            # 右侧三行紧凑成组，形成与大温度区呼应的辅助数据块
             painter.setFont(_wfont(9, weight_secondary))
             painter.setPen(text_sec)
-            painter.drawText(QRect(w - 104, 42, 84, 18),
+            painter.drawText(QRect(w - 104, 36, 84, 16),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"最高 {t_max}°")
-            painter.drawText(QRect(w - 104, 60, 84, 18),
+            painter.drawText(QRect(w - 104, 52, 84, 16),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"最低 {t_min}°")
-            painter.setFont(_wfont(9, QFont.Weight.DemiBold))
+            painter.setFont(_wfont(9, QFont.Weight.Medium))
             painter.setPen(feels_color)
-            painter.drawText(QRect(w - 104, 78, 84, 18),
+            painter.drawText(QRect(w - 104, 68, 84, 16),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                              f"体感 {int(round(feels))}°")
+
+            # 主视觉区与 6 小时预报之间的极淡呼吸分割线
+            painter.setPen(QPen(divider_color, 0.75))
+            painter.drawLine(20, 93, w - 20, 93)
 
             if hours_data:
                 cols = [hr for hr in hours_data if isinstance(hr, dict)][:6]
@@ -1033,16 +1038,16 @@ class WeatherWidgetCard(QWidget):
                         label = _safe_str(hr.get("t"), "").replace(":00", "时")
                         painter.setFont(_wfont(8, weight_secondary))
                         painter.setPen(text_muted)
-                        painter.drawText(QRectF(cx, 102, col_w, 14), Qt.AlignmentFlag.AlignCenter, label)
-                        draw_weather_icon(painter, QRectF(cx + (col_w - 20) * 0.5, 118, 20, 20),
+                        painter.drawText(QRectF(cx, 100, col_w, 14), Qt.AlignmentFlag.AlignCenter, label)
+                        draw_weather_icon(painter, QRectF(cx + (col_w - 18) * 0.5, 117, 18, 18),
                                           hr.get("code", 0), text_pri)
-                        painter.setFont(_wfont(9, QFont.Weight.DemiBold, display=True))
+                        painter.setFont(_wfont(9, QFont.Weight.Medium, display=True))
                         painter.setPen(text_pri)
-                        painter.drawText(QRectF(cx, 140, col_w, 18), Qt.AlignmentFlag.AlignCenter,
+                        painter.drawText(QRectF(cx, 138, col_w, 16), Qt.AlignmentFlag.AlignCenter,
                                          f"{_safe_int(hr.get('temp'), 0)}°")
 
             painter.setPen(QPen(divider_color, 0.75))
-            painter.drawLine(20, 164, w - 20, 164)
+            painter.drawLine(20, 161, w - 20, 161)
 
             valid_days = [d for d in days_data if isinstance(d, dict)] if days_data else []
             if valid_days:
@@ -1054,35 +1059,35 @@ class WeatherWidgetCard(QWidget):
                 for i, day in enumerate(valid_days[:3]):
                     d_min = _safe_float(day.get("min"), 0.0)
                     d_max = _safe_float(day.get("max"), d_min)
-                    y = 172 + i * 22
+                    y = 169 + i * 22
                     painter.setFont(_wfont(9, weight_secondary))
                     painter.setPen(text_sec)
                     painter.drawText(QRect(20, y, 38, 20),
                                      Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                      labels[i] if i < len(labels) else "")
-                    draw_weather_icon(painter, QRectF(60, y + 1, 22, 18),
+                    draw_weather_icon(painter, QRectF(60, y + 1, 20, 18),
                                       day.get("code", 0), text_sec)
                     painter.setFont(_wfont(9, weight_secondary, display=True))
                     painter.setPen(text_muted)
                     painter.drawText(QRect(84, y, 30, 20),
                                      Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                                      f"{int(round(d_min))}°")
-                    track = QRectF(120, y + 8, 62, 4.5)
+                    track = QRectF(122, y + 8.2, 60, 3.6)
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(255, 255, 255, 26) if track_dark else QColor(15, 23, 42, 20))
-                    painter.drawRoundedRect(track, 2.25, 2.25)
+                    painter.setBrush(QColor(255, 255, 255, 22) if track_dark else QColor(15, 23, 42, 16))
+                    painter.drawRoundedRect(track, 1.8, 1.8)
                     lo = track.left() + (d_min - base_min) / span * track.width()
                     hi = track.left() + (d_max - base_min) / span * track.width()
                     bar_rect = QRectF(lo, track.top(), max(6.0, hi - lo), track.height())
                     bar_grad = QLinearGradient(bar_rect.left(), 0, bar_rect.right(), 0)
                     if d_max >= 24.0:
-                        bar_grad.setColorAt(0.0, QColor("#38bdf8") if track_dark else QColor("#0284c7"))
-                        bar_grad.setColorAt(1.0, QColor("#fbbf24") if track_dark else QColor("#f59e0b"))
+                        bar_grad.setColorAt(0.0, QColor("#68b5f8") if track_dark else QColor("#2582c8"))
+                        bar_grad.setColorAt(1.0, QColor("#e8b86d") if track_dark else QColor("#d98b2b"))
                     else:
-                        bar_grad.setColorAt(0.0, QColor("#60a5fa") if track_dark else QColor("#2563eb"))
-                        bar_grad.setColorAt(1.0, QColor("#38bdf8") if track_dark else QColor("#0ea5e9"))
+                        bar_grad.setColorAt(0.0, QColor("#6ea6f4") if track_dark else QColor("#3b82d6"))
+                        bar_grad.setColorAt(1.0, QColor("#68b5f8") if track_dark else QColor("#2996d8"))
                     painter.setBrush(bar_grad)
-                    painter.drawRoundedRect(bar_rect, 2.25, 2.25)
+                    painter.drawRoundedRect(bar_rect, 1.8, 1.8)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.setFont(_wfont(9, QFont.Weight.DemiBold, display=True))
                     painter.setPen(text_pri)
@@ -1092,7 +1097,7 @@ class WeatherWidgetCard(QWidget):
             else:
                 painter.setFont(_wfont(9, weight_secondary))
                 painter.setPen(text_sec)
-                painter.drawText(QRect(20, 176, w - 40, 22),
+                painter.drawText(QRect(20, 174, w - 40, 22),
                                  Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                  f"湿度 {humidity}%   体感 {int(round(feels))}°")
 
@@ -1130,11 +1135,11 @@ class WeatherDetailPopup(QWidget):
             sec = QColor(51, 65, 85)
             muted = QColor(100, 116, 139)
         else:
-            bg = QColor(17, 19, 24, 246)
-            border = QColor(255, 255, 255, 34)
-            pri = QColor(248, 250, 252)
-            sec = QColor(203, 213, 225)
-            muted = QColor(148, 163, 184)
+            bg = QColor(28, 28, 31, 246)
+            border = QColor(255, 255, 255, 28)
+            pri = QColor(246, 246, 248)
+            sec = QColor(206, 206, 212)
+            muted = QColor(154, 154, 162)
         p.fillPath(path, bg)
         p.setPen(QPen(border, 1))
         p.drawPath(path)

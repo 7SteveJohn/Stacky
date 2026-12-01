@@ -10,11 +10,24 @@ from ctypes import wintypes
 import os
 import struct
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import List, Dict, Any
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+
+# ctypes 的 windll 是进程级单例：桌面层也会给 SendMessage* 声明签名，且把
+# LPARAM 定成 32 位，导致这里的指针参数被拒绝或截断。消息 API 改用独立句柄。
+msg_user32 = ctypes.WinDLL("user32", use_last_error=True)
+msg_user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p,
+    ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p
+]
+msg_user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+msg_user32.SendMessageW.argtypes = [
+    wintypes.HWND, ctypes.c_uint, ctypes.c_ssize_t, ctypes.c_void_p
+]
+msg_user32.SendMessageW.restype = ctypes.c_ssize_t
 
 WPARAM = ctypes.c_uint64
 LPARAM = ctypes.c_int64
@@ -39,8 +52,6 @@ user32.DestroyWindow.restype = wintypes.BOOL
 user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
 user32.UnregisterClassW.restype = wintypes.BOOL
 
-user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, WPARAM, ctypes.c_void_p]
-user32.SendMessageW.restype = LRESULT
 
 try:
     user32.ChangeWindowMessageFilterEx.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
@@ -119,8 +130,9 @@ class EverythingIPCClient:
         try:
             future = self._executor.submit(self._do_search_worker, query_str, max_results, timeout)
             return future.result(timeout=timeout + 0.05)
-        except Exception:
+        except FuturesTimeoutError:
             return []
+        # 其余异常上抛，由 search_utils 落盘；不再静默伪装成「没有匹配文件」
 
     def _do_search_worker(self, query_str: str, max_results: int, timeout: float) -> List[Dict[str, Any]]:
         self._ensure_desktop_attached()
@@ -129,14 +141,22 @@ class EverythingIPCClient:
             return []
 
         results: List[Dict[str, Any]] = []
+        tot_items = 0
+        # 「已收到回复」与「有结果」是两件事：Everything 对无匹配的查询同样回一个
+        # numitems=0 的列表。只盯 results 会把每个空查询拖满等待上限，占死工作线程。
+        replied = False
 
         def reply_wnd_proc(hwnd, msg, wparam, lparam):
+            nonlocal replied, tot_items
             if msg == 0x004A:  # WM_COPYDATA
+                # 专用应答窗口只收 Everything 的查询回包，收到即算完成。
+                replied = True
                 try:
                     cds = COPYDATASTRUCT.from_address(lparam)
                     base_addr = cds.lpData
                     # 7 个 DWORD: totfolders, totfiles, totitems, numfolders, numfiles, numitems, offset
-                    _, _, _, _, _, numitems, _ = struct.unpack_from("<IIIIIII", ctypes.string_at(base_addr, 28), 0)
+                    _, _, totitems_val, _, _, numitems, _ = struct.unpack_from("<IIIIIII", ctypes.string_at(base_addr, 28), 0)
+                    tot_items = int(totitems_val)
                     
                     list_header_size = 28
                     item_size = 12  # flags, filename_offset, path_offset
@@ -199,30 +219,42 @@ class EverythingIPCClient:
             payload_buf = ctypes.create_string_buffer(query_payload, len(query_payload))
             cds.lpData = ctypes.cast(payload_buf, ctypes.c_void_p)
 
-            # 超时发送：Everything 无响应时不能把调用线程挂死
+            # 超时发送：Everything 无响应时不能把调用线程挂死。
+            # 地址以整数传给 msg_user32 的 c_void_p 签名；共享 windll 的
+            # 32 位 LPARAM 声明会拒绝指针，异常又被吞掉，表现为永远搜不到。
             try:
                 smto_result = ctypes.c_size_t()
-                user32.SendMessageTimeoutW(
-                    everything_hwnd, 0x004A, reply_hwnd, ctypes.byref(cds),
-                    0x0002, 800, ctypes.byref(smto_result))
+                msg_user32.SendMessageTimeoutW(
+                    everything_hwnd, 0x004A, reply_hwnd, ctypes.addressof(cds),
+                    0x0002, 800, ctypes.addressof(smto_result))
             except AttributeError:
-                user32.SendMessageW(everything_hwnd, 0x004A, reply_hwnd, ctypes.byref(cds))
+                msg_user32.SendMessageW(everything_hwnd, 0x004A, reply_hwnd, ctypes.addressof(cds))
 
-            # 极速消息泵等待 Everything 结果回传
+            # 极速消息泵等待「回包到达」。上限必须小于 search() 的外层超时，
+            # 否则 Everything 不应答时 worker 会超时后仍占着线程池槽位。
             msg = wintypes.MSG()
             start_wait = time.perf_counter()
-            while (time.perf_counter() - start_wait) < timeout and not results:
+            wait_limit = min(timeout, 1.2)
+            while (time.perf_counter() - start_wait) < wait_limit and not replied:
                 if user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, 1):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
                 else:
                     time.sleep(0.003)
 
+            self._last_total_items = max(tot_items, len(results))
             return results
         finally:
             if reply_hwnd:
                 user32.DestroyWindow(reply_hwnd)
             user32.UnregisterClassW(cls_name, h_instance)
+
+    def search_with_total(self, query_str: str, max_results: int = 15, timeout: float = 2.0):
+        """执行检索并同时返回 (结果列表, Everything 全盘总匹配数)。"""
+        self._last_total_items = 0
+        results = self.search(query_str, max_results=max_results, timeout=timeout)
+        total = max(int(getattr(self, "_last_total_items", 0) or 0), len(results))
+        return results, total
 
 
 _client_instance = None
@@ -235,3 +267,6 @@ def get_everything_client() -> EverythingIPCClient:
 
 def search_files(query_str: str, max_results: int = 15, timeout: float = 2.0) -> List[Dict[str, Any]]:
     return get_everything_client().search(query_str, max_results=max_results, timeout=timeout)
+
+def search_files_with_total(query_str: str, max_results: int = 15, timeout: float = 2.0):
+    return get_everything_client().search_with_total(query_str, max_results=max_results, timeout=timeout)

@@ -4,6 +4,11 @@ import time
 import ctypes
 import traceback
 
+# Windows 100% 缩放下 Qt6 默认 DirectWrite 灰度渲染会导致中文字体发细断笔；
+# 启用系统原生 GDI 字体引擎（仅在未显式指定 QT_QPA_PLATFORM 时生效，不影响 offscreen 测试）。
+if sys.platform == "win32" and not os.environ.get("QT_QPA_PLATFORM"):
+    os.environ["QT_QPA_PLATFORM"] = "windows:fontengine=gdi"
+
 def _global_exception_handler(exctype, value, tb):
     err_str = "".join(traceback.format_exception(exctype, value, tb))
     print("Unhandled Exception:", err_str)
@@ -467,8 +472,26 @@ def main():
     act_zen = tray_menu.addAction("隐藏/显示卡片")
     act_zen.triggered.connect(lambda: window_mgr.toggle_zen_mode(animate=True))
 
-    act_grid = tray_menu.addAction("对齐小组件网格")
-    act_grid.triggered.connect(lambda: window_mgr.align_widgets_to_grid())
+    act_grid = tray_menu.addAction("立即优化桌面布局")
+    act_grid.triggered.connect(lambda: window_mgr.action_align_layout())
+
+    act_auto = tray_menu.addAction("自动优化布局")
+    act_auto.setCheckable(True)
+    act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", True)))
+    act_auto.triggered.connect(
+        lambda checked: config_mgr.set("layout_auto_optimize", bool(checked)))
+
+    act_freq = tray_menu.addAction("常用程序靠前")
+    act_freq.setCheckable(True)
+    act_freq.setChecked(bool(config_mgr.get("frequent_first", True)))
+    act_freq.triggered.connect(
+        lambda checked: config_mgr.set("frequent_first", bool(checked)))
+
+    act_home = tray_menu.addAction("桌面智能卡片（建议 / 电量）")
+    act_home.setCheckable(True)
+    act_home.setChecked(bool(config_mgr.get_home_cards_config().get("enabled", True)))
+    act_home.triggered.connect(
+        lambda checked: window_mgr.set_home_cards_enabled(bool(checked)))
 
     act_shelf = tray_menu.addAction("文件中转站")
     act_shelf.setCheckable(True)
@@ -477,6 +500,9 @@ def main():
 
     def _refresh_tray_menu_state():
         act_shelf.setChecked(bool(config_mgr.get_file_shelf_config().get("enabled", True)))
+        act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", True)))
+        act_freq.setChecked(bool(config_mgr.get("frequent_first", True)))
+        act_home.setChecked(bool(config_mgr.get_home_cards_config().get("enabled", True)))
         if hasattr(ui_kit, "menu_qss"):
             tray_menu.setStyleSheet(ui_kit.menu_qss(config_mgr.get("theme", "dark")))
 

@@ -12,6 +12,10 @@ config.json.bak*
 # 运行时用户数据（程序按源码目录相对路径读取，不能移动）
 .desktop_memo.txt
 .desktop_todos.json
+.usage_stats.json
+
+# 外部电量探针二进制（运行时需要，但不随源码上传）
+bin/
 .weather_areas.json
 .weather_cache.json
 .weather_cities.json

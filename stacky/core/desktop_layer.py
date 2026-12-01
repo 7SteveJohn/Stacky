@@ -401,6 +401,76 @@ def pin_to_desktop(hwnd: int, shell_hwnd: int = 0) -> bool:
     return True
 
 
+def bed_window_at_bottom(hwnd: int) -> bool:
+    """独立桌面组件：设 NOACTIVATE/TOOLWINDOW 并置底，不改窗口 owner。
+
+    不挂到桌面 DefView，避免窗口销毁时与 Qt 生命周期冲突；可见性由调用方管理。
+    """
+    if not user32 or not hwnd:
+        return False
+    ex_style = get_window_long_ptr(hwnd, GWL_EXSTYLE)
+    target = ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    if target != ex_style:
+        set_window_long_ptr(hwnd, GWL_EXSTYLE, target)
+    user32.SetWindowPos(
+        hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    )
+    return True
+
+
+def desktop_dock_inset(screen_w: int, screen_h: int, cap: int = 80) -> int:
+    """底部常驻悬浮栏的保守可见高度；没有则 0。
+
+    只认贴底、接近全屏宽、非本进程、非系统 shell、非全屏覆盖层、
+    带 NOACTIVATE/TOOLWINDOW 的窗口。悬浮容器常含透明预留区，
+    因此取 min(窗口高, cap)，绝不把整块容器当布局保留区。
+    """
+    if not user32 or screen_w <= 0 or screen_h <= 0:
+        return 0
+    # 独立句柄：不与其它模块共享 windll 的函数签名。
+    u = ctypes.WinDLL("user32")
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u.EnumWindows.argtypes = [proc_type, wintypes.LPARAM]
+    u.EnumWindows.restype = wintypes.BOOL
+    my_pid = os.getpid()
+    best = [0]
+    shell_classes = (
+        "Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32",
+        "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    )
+
+    def _cb(hwnd, _lparam):
+        if not u.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == my_pid:
+            return True
+        cls_buf = (wintypes.WCHAR * 256)()
+        u.GetClassNameW(hwnd, cls_buf, 256)
+        if cls_buf.value in shell_classes:
+            return True
+        rect = wintypes.RECT()
+        u.GetWindowRect(hwnd, ctypes.byref(rect))
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        if w < screen_w * 0.9 or h >= screen_h * 0.9:
+            return True
+        if rect.bottom < screen_h - 2:
+            return True
+        ex = get_window_long_ptr(int(hwnd), GWL_EXSTYLE)
+        if not (ex & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)):
+            return True
+        best[0] = max(best[0], min(h, cap))
+        return True
+
+    try:
+        u.EnumWindows(proc_type(_cb), 0)
+    except Exception:
+        return 0
+    return best[0]
+
+
 class _ForegroundHookHub:
     """
     Process-wide shared EVENT_SYSTEM_FOREGROUND WinEventHook dispatcher.

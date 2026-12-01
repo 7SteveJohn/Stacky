@@ -216,22 +216,27 @@ class NavItemDelegate(QStyledItemDelegate):
         pill = r.adjusted(2.0, 2.0, -2.0, -2.0)
         if selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(59, 130, 246, 34 if is_light else 38))
-            painter.drawRoundedRect(pill, 8.0, 8.0)
+            painter.setBrush(QColor(15, 23, 42, 16) if is_light else QColor(255, 255, 255, 16))
+            painter.drawRoundedRect(pill, 6.0, 6.0)
+            # 左侧 3px 竖向强调指示条
+            bar_h = 16.0
+            bar_y = pill.center().y() - bar_h / 2.0
+            painter.setBrush(QColor("#005fb8" if is_light else "#5e9cf5"))
+            painter.drawRoundedRect(QRectF(pill.left(), bar_y, 3.0, bar_h), 1.5, 1.5)
         elif hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(15, 23, 42, 12) if is_light else QColor(255, 255, 255, 13))
-            painter.drawRoundedRect(pill, 8.0, 8.0)
+            painter.setBrush(QColor(15, 23, 42, 10) if is_light else QColor(255, 255, 255, 10))
+            painter.drawRoundedRect(pill, 6.0, 6.0)
 
         if selected:
-            fg_color = QColor("#2563eb" if is_light else "#60a5fa")
-            icon_color = fg_color
+            fg_color = QColor("#0f172a" if is_light else "#f5f5f7")
+            icon_color = QColor("#005fb8" if is_light else "#5e9cf5")
         elif is_light:
             fg_color = QColor("#0f172a" if hovered else "#334155")
             icon_color = QColor("#334155" if hovered else "#64748b")
         else:
-            fg_color = QColor("#f1f5f9" if hovered else "#cbd5e1")
-            icon_color = QColor("#cbd5e1" if hovered else "#94a3b8")
+            fg_color = QColor("#ffffff" if hovered else "#d4d4d4")
+            icon_color = QColor("#e5e5e5" if hovered else "#9e9e9e")
 
         kind = index.data(Qt.ItemDataRole.UserRole + 1)
         icon_rect = QRectF(pill.left() + 11.0, pill.center().y() - 9.0, 18.0, 18.0)
@@ -317,38 +322,49 @@ class ThemePreviewCard(QWidget):
 
         if self.theme_key == "light":
             wp = QLinearGradient(thumb.topLeft(), thumb.bottomRight())
-            wp.setColorAt(0.0, QColor("#dbeafe"))
-            wp.setColorAt(0.55, QColor("#eef2ff"))
-            wp.setColorAt(1.0, QColor("#f8fafc"))
+            wp.setColorAt(0.0, QColor("#e8ecf2"))
+            wp.setColorAt(1.0, QColor("#f5f7fa"))
             p.fillRect(thumb, wp)
-            glow = QRadialGradient(thumb.right() - 16.0, thumb.top() + 10.0, 42.0)
-            glow.setColorAt(0.0, QColor(96, 165, 250, 75))
-            glow.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(thumb, glow)
-            glass_fill = QColor(255, 255, 255, 224)
-            glass_rim = QColor(15, 23, 42, 26)
-            pill_bar = QColor(15, 23, 42, 48)
+            glass_fill = QColor(255, 255, 255, 232)
+            glass_rim = QColor(15, 23, 42, 22)
+            pill_bar = QColor(15, 23, 42, 42)
+            tile_colors = (
+                QColor(59, 130, 246, 155),
+                QColor(15, 23, 42, 34),
+                QColor(15, 23, 42, 26),
+                QColor(15, 23, 42, 26),
+                QColor(15, 23, 42, 34),
+                QColor(15, 23, 42, 22),
+            )
         elif self.theme_key == "oled":
-            p.fillRect(thumb, QColor("#040507"))
-            glow = QRadialGradient(thumb.left() + 22.0, thumb.bottom() - 8.0, 44.0)
-            glow.setColorAt(0.0, QColor(59, 130, 246, 36))
-            glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.fillRect(thumb, glow)
-            glass_fill = QColor(14, 16, 22, 242)
-            glass_rim = QColor(255, 255, 255, 48)
-            pill_bar = QColor(255, 255, 255, 90)
+            p.fillRect(thumb, QColor("#060607"))
+            glass_fill = QColor(16, 16, 18, 244)
+            glass_rim = QColor(255, 255, 255, 34)
+            pill_bar = QColor(255, 255, 255, 72)
+            tile_colors = (
+                QColor(94, 156, 245, 165),
+                QColor(255, 255, 255, 44),
+                QColor(255, 255, 255, 30),
+                QColor(255, 255, 255, 30),
+                QColor(255, 255, 255, 42),
+                QColor(255, 255, 255, 26),
+            )
         else:
             wp = QLinearGradient(thumb.topLeft(), thumb.bottomRight())
-            wp.setColorAt(0.0, QColor("#1e293b"))
-            wp.setColorAt(1.0, QColor("#0f172a"))
+            wp.setColorAt(0.0, QColor("#27272a"))
+            wp.setColorAt(1.0, QColor("#1b1b1e"))
             p.fillRect(thumb, wp)
-            glow = QRadialGradient(thumb.right() - 18.0, thumb.top() + 12.0, 46.0)
-            glow.setColorAt(0.0, QColor(59, 130, 246, 82))
-            glow.setColorAt(1.0, QColor(15, 23, 42, 0))
-            p.fillRect(thumb, glow)
-            glass_fill = QColor(30, 35, 46, 214)
-            glass_rim = QColor(255, 255, 255, 56)
-            pill_bar = QColor(255, 255, 255, 110)
+            glass_fill = QColor(38, 38, 42, 224)
+            glass_rim = QColor(255, 255, 255, 36)
+            pill_bar = QColor(255, 255, 255, 84)
+            tile_colors = (
+                QColor(94, 156, 245, 175),
+                QColor(255, 255, 255, 48),
+                QColor(255, 255, 255, 32),
+                QColor(255, 255, 255, 32),
+                QColor(255, 255, 255, 44),
+                QColor(255, 255, 255, 28),
+            )
 
         # 微缩毛玻璃文件夹卡片
         cw, ch = 54.0, 34.0
@@ -356,14 +372,14 @@ class ThemePreviewCard(QWidget):
         cy = thumb.top() + 7.0
         mini_card = QRectF(cx, cy, cw, ch)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 35 if self.theme_key == "light" else 75))
-        p.drawRoundedRect(mini_card.translated(0.0, 1.6), 7.0, 7.0)
+        p.setBrush(QColor(0, 0, 0, 26 if self.theme_key == "light" else 64))
+        p.drawRoundedRect(mini_card.translated(0.0, 1.5), 7.0, 7.0)
 
         p.setPen(QPen(glass_rim, 0.9))
         p.setBrush(glass_fill)
         p.drawRoundedRect(mini_card, 7.0, 7.0)
 
-        # 3x2 彩色微缩应用图标阵列
+        # 3x2 克制单色微缩图标阵列（仅首格微带强调色点缀，去彩虹占位点）
         dot_sz = 8.4
         gap_x, gap_y = 5.2, 4.0
         grid_w = dot_sz * 3 + gap_x * 2
@@ -371,11 +387,11 @@ class ThemePreviewCard(QWidget):
         gx0 = mini_card.center().x() - grid_w / 2.0
         gy0 = mini_card.center().y() - grid_h / 2.0
         p.setPen(Qt.PenStyle.NoPen)
-        for idx, hex_c in enumerate(self._APP_DOT_COLORS):
+        for idx, tile_c in enumerate(tile_colors):
             r_i, c_i = divmod(idx, 3)
             dx = gx0 + c_i * (dot_sz + gap_x)
             dy = gy0 + r_i * (dot_sz + gap_y)
-            p.setBrush(QColor(hex_c))
+            p.setBrush(tile_c)
             p.drawRoundedRect(QRectF(dx, dy, dot_sz, dot_sz), 2.4, 2.4)
 
         # 底部微缩标题条
@@ -385,13 +401,14 @@ class ThemePreviewCard(QWidget):
 
         # 2. 外框选中环与右下角对勾角标
         if self.is_active:
-            p.setPen(QPen(QColor("#3b82f6"), 2.0))
+            accent_c = QColor("#2563eb" if is_host_light else "#5e9cf5")
+            p.setPen(QPen(accent_c, 1.8))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(thumb, thumb_radius, thumb_radius)
 
             badge = QRectF(thumb.right() - 19.5, thumb.bottom() - 19.5, 15.0, 15.0)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#3b82f6"))
+            p.setBrush(accent_c)
             p.drawEllipse(badge)
 
             ck_pen = QPen(QColor("#ffffff"), 1.7)
@@ -454,11 +471,11 @@ class SettingsCard(QFrame):
         super().__init__(parent)
         self.setObjectName("settingsCard")
         self.box = QVBoxLayout(self)
-        self.box.setContentsMargins(18, 12, 18, 12)
-        self.box.setSpacing(5)
+        self.box.setContentsMargins(20, 14, 20, 14)
+        self.box.setSpacing(6)
         if title:
             h_row = QHBoxLayout()
-            h_row.setContentsMargins(0, 0, 0, 2)
+            h_row.setContentsMargins(0, 0, 0, 4)
             lbl = QLabel(title, self)
             lbl.setObjectName("cardHeaderTitle")
             h_row.addWidget(lbl)
@@ -472,10 +489,10 @@ class SettingsCard(QFrame):
         left_desc: str = "",
         right_widget: Optional[QWidget] = None,
     ) -> QWidget:
-        """添加标准设置行：左侧标题与副标题描述，右侧对齐操作控件。"""
+        """添加标准设置行：左侧标题与可选简短说明，右侧对齐操作控件。"""
         row = QWidget(self)
         r_layout = QHBoxLayout(row)
-        r_layout.setContentsMargins(0, 4, 0, 4)
+        r_layout.setContentsMargins(0, 6, 0, 6)
         r_layout.setSpacing(16)
 
         text_col = QVBoxLayout()
@@ -492,8 +509,8 @@ class SettingsCard(QFrame):
 
         r_layout.addLayout(text_col, stretch=1)
         if right_widget:
-            if isinstance(right_widget, QComboBox) and right_widget.minimumWidth() < 120:
-                right_widget.setMinimumWidth(164)
+            if isinstance(right_widget, QComboBox) and right_widget.minimumWidth() < 184:
+                right_widget.setMinimumWidth(184)
             r_layout.addWidget(
                 right_widget,
                 0,
@@ -699,9 +716,10 @@ class SettingsDialog(CenteredDialog):
             btn_hover_bg = "#f8fafc"
             btn_hover_border = "rgba(15, 23, 42, 0.23)"
             btn_press_bg = "#ebeef4"
-            primary_bg = "#3b82f6"
-            primary_hover = "#2563eb"
-            primary_press = "#1d4ed8"
+            primary_bg = "#005fb8"
+            primary_hover = "#0053a6"
+            primary_press = "#00478f"
+            primary_fg = "#ffffff"
             list_bg = "#f8fafc"
             list_border = "rgba(15, 23, 42, 0.09)"
             list_item_fg = "#1e293b"
@@ -717,60 +735,61 @@ class SettingsDialog(CenteredDialog):
             footer_border = "rgba(15, 23, 42, 0.07)"
         else:
             is_oled = t_key == "oled"
-            dlg_bg = "#07080a" if is_oled else "#111318"
-            fg = "#f1f5f9"
-            sidebar_bg = "#040507" if is_oled else "#0c0e13"
-            sidebar_border = "rgba(255, 255, 255, 0.065)" if is_oled else "rgba(255, 255, 255, 0.06)"
-            brand_fg = "#f8fafc"
-            badge_bg = "rgba(59, 130, 246, 0.14)"
-            badge_fg = "#60a5fa"
-            search_bg = "#10131a" if is_oled else "#161a23"
-            search_border = "rgba(255, 255, 255, 0.08)"
-            search_focus = "#3b82f6"
-            page_title_fg = "#f8fafc"
-            card_bg = "#0e1015" if is_oled else "#171a22"
-            card_border = "rgba(255, 255, 255, 0.075)" if is_oled else "rgba(255, 255, 255, 0.065)"
-            card_header_fg = "#94a3b8"
-            row_title_fg = "#eef2f6"
-            row_desc_fg = "#8b95a5"
-            div_bg = "rgba(255, 255, 255, 0.05)" if is_oled else "rgba(255, 255, 255, 0.045)"
-            field_bg = "#151922" if is_oled else "#1e222d"
-            field_fg = "#f1f5f9"
-            field_border = "rgba(255, 255, 255, 0.10)"
-            field_hover_bg = "#1a1f2b" if is_oled else "#242937"
-            field_hover_border = "rgba(255, 255, 255, 0.19)"
-            field_focus_bg = "#161a24" if is_oled else "#1f2430"
-            field_focus_border = "#3b82f6"
+            dlg_bg = "#0a0a0b" if is_oled else "#1c1c1e"
+            fg = "#f2f2f5"
+            sidebar_bg = "#060607" if is_oled else "#171719"
+            sidebar_border = "transparent"
+            brand_fg = "#f5f5f7"
+            badge_bg = "transparent"
+            badge_fg = "#7c7c82"
+            search_bg = "#141416" if is_oled else "#242427"
+            search_border = "rgba(255, 255, 255, 0.06)"
+            search_focus = "#5e9cf5"
+            page_title_fg = "#f5f5f7"
+            card_bg = "#131315" if is_oled else "#242427"
+            card_border = "rgba(255, 255, 255, 0.045)"
+            card_header_fg = "#8e8e93"
+            row_title_fg = "#f0f0f3"
+            row_desc_fg = "#8a8a90"
+            div_bg = "rgba(255, 255, 255, 0.04)"
+            field_bg = "#1a1a1d" if is_oled else "#2e2e32"
+            field_fg = "#f2f2f5"
+            field_border = "rgba(255, 255, 255, 0.06)"
+            field_hover_bg = "#222226" if is_oled else "#36363b"
+            field_hover_border = "rgba(255, 255, 255, 0.12)"
+            field_focus_bg = "#1c1c1f" if is_oled else "#28282c"
+            field_focus_border = "#5e9cf5"
             field_dis_bg = "rgba(255, 255, 255, 0.02)"
-            field_dis_fg = "#64748b"
-            field_dis_border = "rgba(255, 255, 255, 0.05)"
-            popup_bg = "#10131a" if is_oled else "#181c26"
-            popup_fg = "#f1f5f9"
-            popup_border = "rgba(255, 255, 255, 0.12)"
-            popup_hover = "rgba(255, 255, 255, 0.08)"
-            popup_sel = "#3b82f6"
-            btn_bg = "#161a24" if is_oled else "#1f2430"
-            btn_fg = "#eef2f6"
-            btn_border = "rgba(255, 255, 255, 0.10)"
-            btn_hover_bg = "#1e2330" if is_oled else "#272d3c"
-            btn_hover_border = "rgba(255, 255, 255, 0.19)"
-            btn_press_bg = "#12151e" if is_oled else "#191d27"
-            primary_bg = "#3b82f6"
-            primary_hover = "#2563eb"
-            primary_press = "#1d4ed8"
-            list_bg = "#0a0c10" if is_oled else "#12151c"
-            list_border = "rgba(255, 255, 255, 0.075)"
-            list_item_fg = "#e2e8f0"
+            field_dis_fg = "#68686e"
+            field_dis_border = "rgba(255, 255, 255, 0.035)"
+            popup_bg = "#18181b" if is_oled else "#2a2a2e"
+            popup_fg = "#f2f2f5"
+            popup_border = "rgba(255, 255, 255, 0.08)"
+            popup_hover = "rgba(255, 255, 255, 0.07)"
+            popup_sel = "#3a3a40"
+            btn_bg = "#1a1a1d" if is_oled else "#2e2e32"
+            btn_fg = "#ededf0"
+            btn_border = "rgba(255, 255, 255, 0.06)"
+            btn_hover_bg = "#242428" if is_oled else "#37373c"
+            btn_hover_border = "rgba(255, 255, 255, 0.12)"
+            btn_press_bg = "#141416" if is_oled else "#26262a"
+            primary_bg = "#4d8ce8"
+            primary_hover = "#5e9cf5"
+            primary_press = "#3d7cd6"
+            primary_fg = "#ffffff"
+            list_bg = "transparent"
+            list_border = "transparent"
+            list_item_fg = "#e5e5ea"
             list_hover = "rgba(255, 255, 255, 0.05)"
-            list_sel_bg = "rgba(59, 130, 246, 0.18)"
-            list_sel_fg = "#93c5fd"
-            groove_bg = "rgba(255, 255, 255, 0.14)"
-            slider_accent = "#3b82f6"
-            sb_handle = "rgba(255, 255, 255, 0.16)"
-            sb_hover = "rgba(255, 255, 255, 0.32)"
+            list_sel_bg = "rgba(255, 255, 255, 0.09)"
+            list_sel_fg = "#ffffff"
+            groove_bg = "rgba(255, 255, 255, 0.13)"
+            slider_accent = "#5e9cf5"
+            sb_handle = "rgba(255, 255, 255, 0.14)"
+            sb_hover = "rgba(255, 255, 255, 0.28)"
             ind_bg = "rgba(255, 255, 255, 0.04)"
-            ind_border = "rgba(255, 255, 255, 0.30)"
-            footer_border = "rgba(255, 255, 255, 0.06)"
+            ind_border = "rgba(255, 255, 255, 0.24)"
+            footer_border = "rgba(255, 255, 255, 0.035)"
 
         qss = f"""
             QDialog {{
@@ -808,25 +827,25 @@ class SettingsDialog(CenteredDialog):
                 background-color: {badge_bg};
                 color: {badge_fg};
                 font-family: {UI_FONT_CSS};
-                font-size: 11px;
-                font-weight: 600;
-                border-radius: 9px;
+                font-size: 12px;
+                font-weight: 500;
+                border-radius: 6px;
                 padding: 2px 7px;
             }}
             QLineEdit#settingsSearch {{
                 background-color: {search_bg};
                 border: 1px solid {search_border};
-                border-radius: 8px;
+                border-radius: 6px;
                 padding: 0px 10px 0px 6px;
                 color: {fg};
                 font-family: {UI_FONT_CSS};
                 font-size: 12px;
                 min-height: 32px;
                 max-height: 34px;
-                selection-background-color: #3b82f6;
+                selection-background-color: {search_focus};
             }}
             QLineEdit#settingsSearch:focus {{
-                border: 1.5px solid {search_focus};
+                border: 1px solid {search_focus};
                 background-color: {field_focus_bg};
             }}
 
@@ -851,7 +870,7 @@ class SettingsDialog(CenteredDialog):
             QFrame#settingsCard {{
                 background-color: {card_bg};
                 border: 1px solid {card_border};
-                border-radius: 12px;
+                border-radius: 8px;
             }}
             QLabel#cardHeaderTitle {{
                 font-family: {UI_FONT_CSS};
@@ -897,7 +916,7 @@ class SettingsDialog(CenteredDialog):
                 padding: 5px 30px 5px 11px;
                 font-family: {UI_FONT_CSS};
                 font-size: 13px;
-                min-height: 20px;
+                min-height: 22px;
                 selection-background-color: #3b82f6;
             }}
             QLineEdit {{
@@ -943,7 +962,7 @@ class SettingsDialog(CenteredDialog):
                 selection-color: #ffffff;
             }}
             QComboBox QAbstractItemView::item {{
-                height: 30px;
+                height: 32px;
                 padding: 0 8px;
                 border-radius: 5px;
             }}
@@ -977,12 +996,11 @@ class SettingsDialog(CenteredDialog):
                 color: {btn_fg};
                 border: 1px solid {btn_border};
                 border-radius: 7px;
-                padding: 0px 14px;
+                padding: 4px 14px;
                 font-family: {UI_FONT_CSS};
                 font-size: 13px;
                 font-weight: 500;
-                min-height: 30px;
-                max-height: 32px;
+                min-height: 24px;
             }}
             QPushButton:hover {{
                 background-color: {btn_hover_bg};
@@ -1006,9 +1024,9 @@ class SettingsDialog(CenteredDialog):
             }}
             QPushButton#btnPrimary {{
                 background-color: {primary_bg};
-                color: #ffffff;
+                color: {primary_fg};
                 border: none;
-                border-radius: 7px;
+                border-radius: 6px;
                 font-weight: 600;
                 min-width: 84px;
                 min-height: 32px;
@@ -1135,7 +1153,7 @@ class SettingsDialog(CenteredDialog):
         s_box.setContentsMargins(12, 18, 12, 16)
         s_box.setSpacing(12)
 
-        # 品牌头部行：28x28 图标 + Stacky + v1.0.3 胶囊角标
+        # 品牌头部行：28x28 图标 + Stacky + 版本胶囊角标
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(4, 0, 4, 2)
         brand_row.setSpacing(9)
@@ -1150,7 +1168,12 @@ class SettingsDialog(CenteredDialog):
         brand_row.addWidget(brand)
         brand_row.addStretch()
 
-        ver = QLabel("v1.0.3", sidebar_frame)
+        try:
+            import stacky as _stacky_pkg
+            _ver_str = f"v{getattr(_stacky_pkg, '__version__', '1.0.4')}"
+        except Exception:
+            _ver_str = "v1.0.4"
+        ver = QLabel(_ver_str, sidebar_frame)
         ver.setObjectName("sidebarVersionBadge")
         brand_row.addWidget(ver)
         s_box.addLayout(brand_row)
@@ -1594,7 +1617,7 @@ class SettingsDialog(CenteredDialog):
         self.combo_summon_target.addItem("搜索与抽屉", "drawer")
         target_val = self.config_manager.get("summon_target", "card")
         self.combo_summon_target.setCurrentIndex(1 if target_val == "drawer" else 0)
-        summon_card.add_row("呼出目标", "按下全局快捷键时唤出卡片或抽屉", self.combo_summon_target)
+        summon_card.add_row("呼出目标", "", self.combo_summon_target)
 
         summon_card.add_divider()
 
@@ -1603,7 +1626,7 @@ class SettingsDialog(CenteredDialog):
         self.combo_post_launch.addItem("启动后保持展开", "keep_open")
         p_act = self.config_manager.get_post_launch_action()
         self.combo_post_launch.setCurrentIndex(1 if p_act == "keep_open" else 0)
-        summon_card.add_row("启动应用后", "从抽屉启动程序后的窗口动作", self.combo_post_launch)
+        summon_card.add_row("启动应用后", "", self.combo_post_launch)
 
         summon_card.add_divider()
 
@@ -1655,17 +1678,29 @@ class SettingsDialog(CenteredDialog):
         # 4. 系统与桌面
         sys_card = SettingsCard("系统行为", page)
 
+        self.chk_frequent_first = ToggleSwitch()
+        self.chk_frequent_first.setChecked(
+            bool(self.config_manager.get("frequent_first", True))
+        )
+        sys_card.add_row(
+            "常用应用自动置顶",
+            "按启动频率与时段习惯，自动将常用程序排到文件夹前排",
+            self.chk_frequent_first,
+        )
+
+        sys_card.add_divider()
+
         self.chk_double_click_hide = ToggleSwitch()
         self.chk_double_click_hide.setChecked(
             self.config_manager.is_double_click_desktop_hide_enabled()
         )
-        sys_card.add_row("双击桌面空白处隐藏", "双击壁纸空白区域一键收起或恢复桌面卡片", self.chk_double_click_hide)
+        sys_card.add_row("双击桌面空白处隐藏", "", self.chk_double_click_hide)
 
         sys_card.add_divider()
 
         self.chk_autostart = ToggleSwitch()
         self.chk_autostart.setChecked(is_autostart_enabled())
-        sys_card.add_row("开机自动启动", "登录 Windows 后静默驻留桌面", self.chk_autostart)
+        sys_card.add_row("开机自动启动", "", self.chk_autostart)
         box.addWidget(sys_card)
 
         box.addStretch()
@@ -1807,7 +1842,7 @@ class SettingsDialog(CenteredDialog):
         cur_disp = self.config_manager.get_app_display_mode()
         d_map = {"classic": 0, "large_icon": 1}
         self.combo_display_mode.setCurrentIndex(d_map.get(cur_disp, 0))
-        display_card.add_row("显示密度", "控制卡片与抽屉中应用图标下方是否显示名称", self.combo_display_mode)
+        display_card.add_row("显示密度", "", self.combo_display_mode)
 
         display_card.add_divider()
 
@@ -1839,7 +1874,7 @@ class SettingsDialog(CenteredDialog):
 
         op_layout.addWidget(self.slider_op)
         op_layout.addWidget(self.lbl_op_val)
-        layer_card.add_row("卡片不透明度", "拖动实时预览卡片对桌面壁纸的透光度", op_widget)
+        layer_card.add_row("卡片不透明度", "", op_widget)
 
         layer_card.add_divider()
 
@@ -2010,6 +2045,10 @@ class SettingsDialog(CenteredDialog):
                 self.combo_hotkey.setCurrentIndex(max(0, hk_idx))
             if hasattr(self, "chk_everything"):
                 self.chk_everything.setChecked(self.config_manager.is_everything_enabled())
+            if hasattr(self, "chk_frequent_first"):
+                self.chk_frequent_first.setChecked(
+                    bool(self.config_manager.get("frequent_first", True))
+                )
             if hasattr(self, "chk_double_click_hide"):
                 self.chk_double_click_hide.setChecked(
                     self.config_manager.is_double_click_desktop_hide_enabled()
@@ -2279,7 +2318,7 @@ class SettingsDialog(CenteredDialog):
         self.combo_shelf_edge.addItem("屏幕右侧", "right")
         self.combo_shelf_edge.addItem("屏幕左侧", "left")
         self.combo_shelf_edge.setCurrentIndex(1 if shelf_cfg.get("edge", "right") == "left" else 0)
-        shelf_card.add_row("吸附边缘", "中转站停靠的屏幕侧边", self.combo_shelf_edge)
+        shelf_card.add_row("吸附边缘", "", self.combo_shelf_edge)
 
         shelf_card.add_divider()
 
@@ -2315,7 +2354,7 @@ class SettingsDialog(CenteredDialog):
         self.combo_weather_size.addItem("2 × 2 方卡", "2x2")
         self.combo_weather_size.addItem("2 × 1 胶囊", "2x1")
         self.combo_weather_size.setCurrentIndex(1 if w_cfg.get("size") == "2x1" else 0)
-        weather_card.add_row("卡片尺寸", "选择标准方卡或紧凑横向胶囊", self.combo_weather_size)
+        weather_card.add_row("卡片尺寸", "", self.combo_weather_size)
 
         weather_card.add_divider()
 
@@ -2351,7 +2390,7 @@ class SettingsDialog(CenteredDialog):
         c_idx = self.combo_city.findText(cur_city)
         if c_idx >= 0:
             self.combo_city.setCurrentIndex(c_idx)
-        weather_card.add_row("常用城市", "快速点选填充下方城市名称", self.combo_city)
+        weather_card.add_row("常用城市", "", self.combo_city)
 
         weather_card.add_divider()
 
@@ -2359,7 +2398,7 @@ class SettingsDialog(CenteredDialog):
         self.edit_city.setPlaceholderText("例如：成都、绵阳、杭州、深圳…")
         self.edit_city.setFixedWidth(200)
         self.combo_city.currentTextChanged.connect(self.edit_city.setText)
-        weather_card.add_row("城市名称", "输入任意城市名称，保存后生效", self.edit_city)
+        weather_card.add_row("城市名称", "", self.edit_city)
 
         weather_card.add_divider()
 
@@ -2367,7 +2406,7 @@ class SettingsDialog(CenteredDialog):
         self.combo_district.setFixedWidth(200)
         self.combo_district.addItem("市级（不细分）", None)
         self.combo_district.setEnabled(False)
-        weather_card.add_row("所属区县", "细化到区县以获取更准确的实况气温", self.combo_district)
+        weather_card.add_row("所属区县", "", self.combo_district)
         self.districts_loaded.connect(self._on_districts_loaded)
         self._reload_districts(cur_city, w_cfg.get("region", ""), w_cfg.get("district", ""))
         self.combo_city.currentTextChanged.connect(self._on_city_changed_for_districts)
@@ -3004,6 +3043,12 @@ class SettingsDialog(CenteredDialog):
         layer = self.combo_layer.currentData()
         self.config_manager.set("layer_mode", layer)
 
+        if hasattr(self, "chk_frequent_first"):
+            is_freq_on = self.chk_frequent_first.isChecked()
+            self.config_manager.set("frequent_first", is_freq_on)
+            if is_freq_on and self.window_manager and hasattr(self.window_manager, "_refresh_frequent_first"):
+                self.window_manager._refresh_frequent_first()
+
         if hasattr(self, "chk_double_click_hide"):
             is_zen_on = self.chk_double_click_hide.isChecked()
             self.config_manager.set_double_click_desktop_hide_enabled(is_zen_on)
@@ -3058,6 +3103,9 @@ class SettingsDialog(CenteredDialog):
         self._accepted_and_saved = True
         self._rolled_back = False
         self._broadcast_runtime_sync()
+        # 运行态同步里其它配置实例可能回写同一文件，最后再落一次盘，
+        # 保证「保存并应用」结束后文件与界面一致。
+        self.config_manager.save()
 
     def _broadcast_runtime_sync(self):
         """把当前 ConfigManager 中的主题、不透明度、层级与各小组件配置热同步到桌面。"""
@@ -3203,7 +3251,11 @@ class SettingsDialog(CenteredDialog):
             ):
                 self.window_manager.init_everything_widget(ev_cfg)
             elif self.window_manager.everything_window is not None:
-                self.window_manager.everything_window.set_size_mode(ev_cfg.get("size", "2x2"))
+                ev_win = self.window_manager.everything_window
+                # 右键关掉的微件只是隐藏，重新打开开关必须真正显示回来
+                if not ev_win.isVisible():
+                    ev_win.show()
+                ev_win.set_size_mode(ev_cfg.get("size", "2x2"))
 
         for win in list(self.window_manager.windows.values()):
             if hasattr(win, "apply_blur_effect"):

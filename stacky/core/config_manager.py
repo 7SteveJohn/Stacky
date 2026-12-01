@@ -92,7 +92,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "active_folder_index": 0,
     "managed_storage_enabled": True,       # 是否启用真实物理目录映射
     "managed_storage_root": "",           # 物理根目录 (默认独立 Stacky 目录 %USERPROFILE%\\Stacky)
-    "managed_drop_action": "move",        # "move" (物理移动桌面图标入库), "copy" (仅复制快捷方式)
+    "managed_drop_action": "copy",        # 默认只复制/引用，绝不擅自把桌面文件搬走；"move" 需用户显式选择
+    "managed_drop_action_ack": False,     # 用户手动在 config 里选回 move 时置 true，避免被迁移覆盖
+    "layout_auto_optimize": False,        # 默认关闭，不在启动时自动移动卡片；仅由用户手动点击「对齐桌面布局」触发
+    "layout_auto_optimize_migrated": True,# 一次性迁移标记：老版本升级后自动关闭开机强排，保护用户手工摆好的布局
+    "frequent_first": True,               # 按近期使用强度把常用程序排到分类前面
+    "dock_inset_enabled": True,           # 检测底部常驻悬浮栏并为其留出安全区
+    "dock_inset_cap": 72,                 # 悬浮栏可见条的保守高度上限（透明预留区不算）
+    "home_cards": {                       # 桌面智能建议堆叠卡（此刻建议 ⇄ 外设电量）与可选独立电量卡
+        "enabled": True,
+        "suggest_slots": 8,
+        "battery_low": 20,
+        "standalone_battery": False,      # 默认合入建议卡第 2 页，按需可拆分独立电量卡
+        "locked": False,
+        "suggest_pos": None,              # 用户拖动后写入，画布基准坐标
+        "battery_pos": None,
+        "suggest_size": None,             # 无极缩放后的内容尺寸，画布基准
+        "battery_size": None,
+    },
     "desktop_pinned_enabled": True,       # 是否启用 Windows Shell 桌面底层常驻机制
     "everything_enabled": True,           # 是否启用 Everything 毫秒级全盘无感文件检索
     "app_display_mode": "classic",        # "classic" (图标 + 名称) / "large_icon" (仅图标)；仅这两种有实现
@@ -228,6 +245,12 @@ class ConfigManager:
                     except Exception as bak_err:
                         print("Failed to recover from config.json.bak, using defaults:", bak_err)
 
+        # 旧版本默认 move 会在用户不知情时把桌面文件物理搬进托管目录。
+        # load() 末尾会把内存配置全量写回文件，所以只改 config.json 会被旧进程覆盖；
+        # 在这里一次性规范化。手动写回 move 的用户把 ack 置 true 即可保留。
+        if data.get("managed_drop_action") == "move" and not data.get("managed_drop_action_ack"):
+            data["managed_drop_action"] = "copy"
+
         # Migration from legacy single-folder structure:
         # If user config has "items" or "folder_name" at root, migrate into "folders"
         legacy_items = data.get("items")
@@ -250,6 +273,13 @@ class ConfigManager:
         # Ensure active folder index is valid
         if "active_folder_index" not in data or data["active_folder_index"] >= len(data["folders"]):
             data["active_folder_index"] = 0
+
+        # 一次性温和迁移：1.0.3 及更早版本把 layout_auto_optimize 默认写成了 True，
+        # 升级到 1.0.4 后静默关闭，避免覆盖升级把用户原本摆好的桌面卡片再次自动重排打乱。
+        if not data.get("layout_auto_optimize_migrated", False):
+            if data.get("layout_auto_optimize") is True:
+                data["layout_auto_optimize"] = False
+            data["layout_auto_optimize_migrated"] = True
 
         # Multi-instance migration: ensure "instances" list exists and is populated
         instances = data.get("instances")
@@ -292,7 +322,9 @@ class ConfigManager:
         with self._save_lock:
             if data is not None:
                 self.data = data
-            tmp_path = f"{self.config_path}.{os.getpid()}.tmp"
+            # 每次写盘用独立临时名：同进程并发/重入 save 时不会互相抢同一个
+            # tmp 导致 os.replace 失败被吞，表现为「设置改了但没保存」。
+            tmp_path = f"{self.config_path}.{os.getpid()}.{time.time_ns()}.tmp"
             bak_path = self.config_path + ".bak"
             try:
                 payload = json.dumps(self.data, ensure_ascii=False, indent=2)
@@ -370,6 +402,27 @@ class ConfigManager:
 
 
     # --- Multi-Instance Management APIs ---
+
+    def sort_folders_by_usage(self, auto_save: bool = True) -> int:
+        """把常用的几项提到文件夹第一页：按场景加权分降序，同分保持原顺序。
+
+        卡片第一页与展开抽屉共用 items 顺序，排一次两边同时生效。
+        全 0 分（无使用记录）时顺序不变，不会一上线就打乱原有排布。
+        """
+        from usage_tracker import suggest_score
+        changed = 0
+        for folder in self.get_folders():
+            items = folder.get("items")
+            if not isinstance(items, list) or len(items) < 2:
+                continue
+            scores = [suggest_score(it.get("path", "")) for it in items]
+            order = sorted(range(len(items)), key=lambda i: (-scores[i], i))
+            if order != list(range(len(items))):
+                folder["items"] = [items[i] for i in order]
+                changed += 1
+        if changed and auto_save:
+            self.save()
+        return changed
 
     def get_instances(self) -> List[Dict[str, Any]]:
         return self.data.get("instances", [])
@@ -598,7 +651,7 @@ class ConfigManager:
         return bool(self.data.get("managed_storage_enabled", True))
 
     def get_managed_drop_action(self) -> str:
-        return self.data.get("managed_drop_action", "move")
+        return self.data.get("managed_drop_action", "copy")
 
     # --- Weather Widget Configuration ---
 
@@ -710,6 +763,23 @@ class ConfigManager:
 
     def set_media_config(self, cfg: Dict[str, Any], auto_save: bool = True):
         self.data["media_widget"] = cfg
+        if auto_save:
+            self.save()
+
+    def get_home_cards_config(self) -> Dict[str, Any]:
+        default_cfg = {"enabled": True, "suggest_slots": 8, "battery_low": 20,
+                       "standalone_battery": False,
+                       "suggest_pos": None, "battery_pos": None,
+                       "suggest_size": None, "battery_size": None}
+        cfg = self.data.get("home_cards")
+        if isinstance(cfg, dict):
+            merged = dict(default_cfg)
+            merged.update(cfg)
+            return merged
+        return default_cfg
+
+    def set_home_cards_config(self, cfg: Dict[str, Any], auto_save: bool = True):
+        self.data["home_cards"] = cfg
         if auto_save:
             self.save()
 

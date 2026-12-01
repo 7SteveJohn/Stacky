@@ -24,7 +24,8 @@ from icon_utils import (
     get_app_icon_pixmap, resolve_actual_path, resolve_shortcut_target, resolve_url_shortcut,
     create_squircle_path, prewarm_icons_batch, parse_dropped_mime_data,
     is_drop_acceptable, extract_site_name_from_url, is_internal_item_drag,
-    mark_cross_folder_drop, consume_cross_folder_drop, STACKY_ITEM_MIME
+    mark_cross_folder_drop, consume_cross_folder_drop, STACKY_ITEM_MIME,
+    open_dropped_with_program, is_open_drop_target
 )
 from search_utils import (
     search_items, safe_calculate_math, parse_web_quick_link,
@@ -307,10 +308,10 @@ class ModernInputDialog(QDialog):
             painter.fillPath(path, grad)
             painter.strokePath(path, QPen(QColor(255, 255, 255, 32), 1.0))
         else:
-            grad.setColorAt(0.0, QColor(22, 24, 31, 248))
-            grad.setColorAt(1.0, QColor(15, 17, 23, 252))
+            grad.setColorAt(0.0, QColor(36, 36, 36, 248))
+            grad.setColorAt(1.0, QColor(30, 30, 30, 252))
             painter.fillPath(path, grad)
-            painter.strokePath(path, QPen(QColor(255, 255, 255, 36), 1.0))
+            painter.strokePath(path, QPen(QColor(255, 255, 255, 22), 1.0))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -515,7 +516,7 @@ class MobileExpandedItemWidget(QWidget):
         if hasattr(overlay, "_internal_drawer_drag_handled"):
             overlay._internal_drawer_drag_handled = False
 
-        action = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+        action = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
 
         was_internal = (
             consume_cross_folder_drop(drag_token)
@@ -527,11 +528,9 @@ class MobileExpandedItemWidget(QWidget):
         if not was_internal:
             if action == Qt.DropAction.IgnoreAction and _is_drag_cancelled_by_user():
                 return
-            # Dropped outside the drawer (e.g. onto Windows Desktop or Explorer)
-            sheet = getattr(overlay, "sheet", None)
-            sheet_contains = sheet.geometry().contains(overlay.mapFromGlobal(QCursor.pos())) if sheet else False
-            if action != Qt.DropAction.IgnoreAction or not sheet_contains:
-                self.request_move_to_desktop.emit(self.item_data)
+            # 外部目标已自行处理拖放，这里绝不再搬动源文件：抢在目标读取路径
+            # 之前把文件移回桌面会破坏它的语义，还会凭空多出桌面图标。
+            # 「移到桌面」改由右键菜单显式触发。
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -548,8 +547,8 @@ class MobileExpandedItemWidget(QWidget):
         glow = max(0.0, min(1.0, float(self.glow_alpha)))
 
         if self.is_selected:
-            painter.fillPath(back_path, QColor(37, 99, 235, 31) if is_light else QColor(59, 130, 246, 56))
-            painter.strokePath(back_path, QPen(QColor(59, 130, 246, 95) if is_light else QColor(96, 165, 250, 115), 1.0))
+            painter.fillPath(back_path, QColor(37, 99, 235, 31) if is_light else QColor(255, 255, 255, 24))
+            painter.strokePath(back_path, QPen(QColor(59, 130, 246, 95) if is_light else QColor(255, 255, 255, 44), 0.9))
         elif glow > 0.01 or self.is_pressed:
             if is_light:
                 if self.is_pressed:
@@ -638,7 +637,7 @@ class MobileExpandedItemWidget(QWidget):
             painter.drawText(QRectF(4, 54, w - 8, 18), Qt.AlignmentFlag.AlignCenter, elided1)
 
             painter.setFont(_ui_font(11, QFont.Weight.Normal))
-            painter.setPen(_ink(self, _INK_LIGHT_SUB, QColor(148, 163, 184, 210)))
+            painter.setPen(_ink(self, _INK_LIGHT_SUB, QColor(176, 176, 176, 215)))
             sub_text = os.path.splitext(os.path.basename(path_str))[1].upper() if path_str else "APP"
             if not sub_text:
                 sub_text = "APP"
@@ -958,8 +957,8 @@ class SearchBannerWidget(QWidget):
 
         # 1. Refined Raycast-style selection & hover surface
         if self.is_selected:
-            fill = QColor(37, 99, 235, 31) if is_light else QColor(59, 130, 246, 56)
-            stroke = QColor(59, 130, 246, 95) if is_light else QColor(96, 165, 250, 115)
+            fill = QColor(37, 99, 235, 31) if is_light else QColor(255, 255, 255, 24)
+            stroke = QColor(59, 130, 246, 95) if is_light else QColor(255, 255, 255, 44)
             painter.fillPath(path, fill)
             painter.strokePath(path, QPen(stroke, 1.0))
         elif glow > 0.01 or self.is_pressed:
@@ -1141,8 +1140,8 @@ class SearchFileBannerWidget(QWidget):
 
         # 1. Refined Raycast-style selection & hover surface
         if self.is_selected:
-            fill = QColor(37, 99, 235, 31) if is_light else QColor(59, 130, 246, 56)
-            stroke = QColor(59, 130, 246, 95) if is_light else QColor(96, 165, 250, 115)
+            fill = QColor(37, 99, 235, 31) if is_light else QColor(255, 255, 255, 24)
+            stroke = QColor(59, 130, 246, 95) if is_light else QColor(255, 255, 255, 44)
             painter.fillPath(path, fill)
             painter.strokePath(path, QPen(stroke, 1.0))
         elif glow > 0.01 or self.is_pressed:
@@ -1381,23 +1380,11 @@ class MorphSheetWidget(QWidget):
             inner_rim.setColorAt(1.0, QColor(0, 0, 0, int(45 * op)))
             painter.strokePath(inner_path, QPen(inner_rim, 1.0))
         else:
-            grad.setColorAt(0.0, QColor(22, 24, 31, int(238 * op)))
-            grad.setColorAt(0.45, QColor(18, 20, 26, int(240 * op)))
-            grad.setColorAt(1.0, QColor(15, 17, 22, int(242 * op)))
+            # 与桌面卡片同源的温润石墨半透明磨砂，消除展开前后的材质割裂
+            grad.setColorAt(0.0, QColor(36, 36, 39, int(204 * op)))
+            grad.setColorAt(1.0, QColor(28, 28, 31, int(212 * op)))
             painter.fillPath(path, grad)
-
-            ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.68)
-            ambient.setColorAt(0.0, QColor(255, 255, 255, int(14 * op)))
-            ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillPath(path, ambient)
-
-            # Dual specular rim: 1px rgba(255,255,255,34) outer rim + subtle inner top sheen
-            painter.strokePath(path, QPen(QColor(255, 255, 255, int(34 * op)), 1.0))
-            inner_rim = QLinearGradient(0, inner_rect.top(), 0, inner_rect.bottom())
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(30 * op)))
-            inner_rim.setColorAt(0.45, QColor(255, 255, 255, 0))
-            inner_rim.setColorAt(1.0, QColor(0, 0, 0, int(42 * op)))
-            painter.strokePath(inner_path, QPen(inner_rim, 1.0))
+            painter.strokePath(path, QPen(QColor(255, 255, 255, int(20 * op)), 1.0))
 
         painter.end()
 
@@ -1499,30 +1486,25 @@ class VectorIconButton(QPushButton):
         is_light = (_drawer_theme(self) == "light")
         hover_t = max(0.0, min(1.0, float(self.hover_alpha)))
 
-        # 1. Restrained frosted capsule highlight
+        # 1. Borderless by default; reveal subtle frosted capsule only on hover / press / active
         close_hot = (self.icon_type == "close" and (self.is_hovered or self.is_pressed))
         active_on = bool(getattr(self, "is_active", False))
         if close_hot:
-            red_alpha = int(195 + 30 * hover_t) if self.is_pressed else int(155 * max(0.35, hover_t))
+            red_alpha = int(190 + 30 * hover_t) if self.is_pressed else int(148 * max(0.35, hover_t))
             painter.fillPath(capsule_path, QColor(239, 68, 68, red_alpha))
-            painter.strokePath(capsule_path, QPen(QColor(248, 113, 113, int(140 * max(0.35, hover_t))), 0.9))
+            painter.strokePath(capsule_path, QPen(QColor(248, 113, 113, int(125 * max(0.35, hover_t))), 0.85))
         elif active_on:
-            fill = QColor(37, 99, 235, int(34 + 18 * hover_t)) if is_light else QColor(59, 130, 246, int(60 + 24 * hover_t))
-            stroke = QColor(37, 99, 235, 85) if is_light else QColor(96, 165, 250, 115)
+            fill = QColor(37, 99, 235, int(26 + 16 * hover_t)) if is_light else QColor(94, 156, 245, int(30 + 18 * hover_t))
+            stroke = QColor(37, 99, 235, 72) if is_light else QColor(94, 156, 245, 96)
             painter.fillPath(capsule_path, fill)
-            painter.strokePath(capsule_path, QPen(stroke, 0.9))
-        elif is_light:
-            base_alpha = int(10 + 16 * hover_t) if not self.is_pressed else 30
-            border_alpha = int(10 + 16 * hover_t) if not self.is_pressed else 32
-            painter.fillPath(capsule_path, QColor(15, 23, 42, base_alpha))
-            if border_alpha > 12:
-                painter.strokePath(capsule_path, QPen(QColor(15, 23, 42, border_alpha), 0.8))
-        else:
-            base_alpha = int(12 + 24 * hover_t) if not self.is_pressed else 48
-            border_alpha = int(14 + 26 * hover_t) if not self.is_pressed else 58
-            painter.fillPath(capsule_path, QColor(255, 255, 255, base_alpha))
-            if border_alpha > 16:
-                painter.strokePath(capsule_path, QPen(QColor(255, 255, 255, border_alpha), 0.8))
+            painter.strokePath(capsule_path, QPen(stroke, 0.85))
+        elif self.is_pressed or hover_t > 0.02:
+            if is_light:
+                base_alpha = 26 if self.is_pressed else int(18 * hover_t)
+                painter.fillPath(capsule_path, QColor(15, 23, 42, base_alpha))
+            else:
+                base_alpha = 40 if self.is_pressed else int(26 * hover_t)
+                painter.fillPath(capsule_path, QColor(255, 255, 255, base_alpha))
 
         # 2. Subpixel Vector Glyph
         cx, cy = w / 2.0, h / 2.0
@@ -1531,7 +1513,7 @@ class VectorIconButton(QPushButton):
         elif active_on:
             glyph_fg = QColor(29, 78, 216, 245) if is_light else QColor(147, 197, 253, 250)
         else:
-            glyph_fg = _ink(self, QColor(51, 65, 85, 235), QColor(226, 232, 240, 235))
+            glyph_fg = _ink(self, QColor(51, 65, 85, 224), QColor(235, 235, 238, 228))
         if self.icon_type == "close":
             pen = QPen(glyph_fg, 1.55)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -2239,8 +2221,8 @@ class HeroExpandedFolderOverlay(QWidget):
 
         self.morph_anim.setStartValue(0.0)
         self.morph_anim.setEndValue(1.0)
-        self.morph_anim.setDuration(180)
-        self.morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.morph_anim.setDuration(260)
+        self.morph_anim.setEasingCurve(QEasingCurve.Type.OutQuint)
         self.morph_anim.start()
         self.update()
 
@@ -2277,12 +2259,12 @@ class HeroExpandedFolderOverlay(QWidget):
 
         self.morph_anim.setStartValue(self.morph_progress)
         self.morph_anim.setEndValue(0.0)
-        self.morph_anim.setDuration(160)
-        self.morph_anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self.morph_anim.setDuration(210)
+        self.morph_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.morph_anim.start()
 
         # Hard safety watchdog: guarantees overlay is never stuck on screen
-        QTimer.singleShot(300, self._ensure_closed)
+        QTimer.singleShot(380, self._ensure_closed)
 
     def _on_collapse_finished(self):
         if getattr(self, "_already_closed", False):
@@ -2337,33 +2319,30 @@ class HeroExpandedFolderOverlay(QWidget):
         target_r = 32.0
         self.sheet.radius = self.start_radius + (target_r - self.start_radius) * min(1.0, max(0.0, t))
 
-        # Dynamic Content Opacity:
-        # Fades smoothly across the morph progress range (0.20 -> 1.00)
+        # 展开后半程再柔和显现内容（避免缩放初期内部网格重排抖动）；收起前半程先淡出内容
         if self.content_container.graphicsEffect():
-            if t <= 0.20:
-                c_op = 0.0
+            if t >= 0.999:
+                c_op = 1.0
+            elif self.is_closing:
+                c_op = min(1.0, max(0.0, (t - 0.28) / 0.72))
+            else:
+                c_op = min(1.0, max(0.0, (t - 0.32) / 0.68)) ** 1.15
+            if c_op <= 0.01:
                 if self.content_container.isVisible():
                     self.content_container.setVisible(False)
             else:
-                c_op = min(1.0, max(0.0, (t - 0.20) / 0.80))
                 if not self.content_container.isVisible():
                     self.content_container.setVisible(True)
             self.content_opacity_effect.setOpacity(c_op)
 
-        # Dynamic Sheet Background Opacity on final collapse phase (t: 0.20 -> 0.0)
-        # Allows the sheet to seamlessly melt back into the desktop card underneath!
-        if self.is_closing and t < 0.20:
-            self.sheet.opacity = max(0.0, min(0.95, 0.95 * (t / 0.20)))
+        # 底板通透度随形变与桌面卡片自然衔接，收起末段无缝融回卡片
+        if self.is_closing and t < 0.25:
+            self.sheet.opacity = max(0.0, min(0.94, 0.78 * (t / 0.25)))
         else:
-            self.sheet.opacity = 0.95
+            self.sheet.opacity = 0.78 + 0.16 * max(0.0, min(1.0, t))
 
         self.sheet.update()
-
-        # Dirty region repainting: Only invalidate the union of old and new sheet geometry with shadow padding!
-        # This reduces repainted pixels by over 95%, completely eliminating dropped frames on 2K/4K displays.
-        new_sheet_geo = self.sheet.geometry()
-        dirty_rect = old_sheet_geo.united(new_sheet_geo).adjusted(-48, -48, 48, 48)
-        self.update(dirty_rect)
+        self.update()
 
     def mousePressEvent(self, event):
         # Click outside sheet collapses and dismisses overlay
@@ -2416,7 +2395,32 @@ class HeroExpandedFolderOverlay(QWidget):
                         QTimer.singleShot(0, self.collapse_and_close)
         return super().nativeEvent(eventType, message)
 
+    def _widget_at(self, global_pos):
+        """返回光标下的抽屉图标控件，找不到返回 None。"""
+        try:
+            pos = self.grid_container.mapFromGlobal(global_pos)
+            for w in self.item_widgets:
+                if isinstance(w, MobileExpandedItemWidget) and w.geometry().contains(pos):
+                    return w
+        except Exception:
+            pass
+        return None
+
     def _handle_overlay_drop(self, mime_data, global_pos) -> bool:
+        # 落点若是抽屉里已有的图标，先按原生桌面语义「交给该目标打开拖入的文件」，
+        # 绝不能继续走收纳，否则只会多出一个卡片条目。
+        target_widget = self._widget_at(global_pos)
+
+        if target_widget is not None and open_dropped_with_program(mime_data, target_widget.item_data):
+            if is_internal_item_drag(mime_data):
+                try:
+                    import json
+                    payload = json.loads(bytes(mime_data.data(STACKY_ITEM_MIME)).decode("utf-8"))
+                    mark_cross_folder_drop(payload.get("drag_token", ""))
+                except Exception:
+                    pass
+            return True
+
         if is_internal_item_drag(mime_data):
             import json
             try:
@@ -2460,12 +2464,7 @@ class HeroExpandedFolderOverlay(QWidget):
         if not local_files and not web_bookmarks:
             return False
 
-        target_slot = -1
-        pos_in_container = self.grid_container.mapFromGlobal(global_pos)
-        for idx, w in enumerate(self.item_widgets):
-            if isinstance(w, MobileExpandedItemWidget) and w.geometry().contains(pos_in_container):
-                target_slot = getattr(w, "grid_index", idx)
-                break
+        target_slot = getattr(target_widget, "grid_index", -1) if target_widget is not None else -1
 
         if web_bookmarks:
             if self.active_subgroup != "全部":
@@ -2481,6 +2480,15 @@ class HeroExpandedFolderOverlay(QWidget):
     def eventFilter(self, watched, event):
         t = event.type()
         if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            pos_in_w = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            global_pos = watched.mapToGlobal(pos_in_w)
+            w = self._widget_at(global_pos)
+            if (w is not None and is_open_drop_target(w.item_data)
+                    and (event.mimeData().hasFormat(STACKY_ITEM_MIME) or event.mimeData().hasUrls())):
+                # 落点是可打开的图标：改用 LinkAction，光标不再带「复制 +」
+                event.setDropAction(Qt.DropAction.LinkAction)
+                event.accept()
+                return True
             if is_drop_acceptable(event.mimeData()):
                 event.acceptProposedAction()
                 return True
@@ -2489,7 +2497,12 @@ class HeroExpandedFolderOverlay(QWidget):
             global_pos = watched.mapToGlobal(pos_in_w)
             if self._handle_overlay_drop(event.mimeData(), global_pos):
                 self._internal_drawer_drag_handled = True
-                event.acceptProposedAction()
+                w = self._widget_at(global_pos)
+                if w is not None and is_open_drop_target(w.item_data):
+                    event.setDropAction(Qt.DropAction.LinkAction)
+                    event.accept()
+                else:
+                    event.acceptProposedAction()
             else:
                 event.ignore()
             return True
@@ -2525,9 +2538,8 @@ class HeroExpandedFolderOverlay(QWidget):
 
         p = max(0.0, min(1.0, float(self.morph_progress)))
 
-        # 1. Deep, elegant ambient scrim dimming
-        # Paints ONLY the region marked dirty (event.rect()) to avoid full-screen software alpha repainting!
-        scrim_alpha = 110 if self.morph_anim.state() == QVariantAnimation.State.Running else int(110 * p)
+        # 柔和遮罩随 morph_progress 平滑淡入淡出，彻底消除第 0ms 硬切闪黑
+        scrim_alpha = int(72 * p)
         painter.fillRect(event.rect(), QColor(0, 0, 0, scrim_alpha))
 
         # 2. Ambient drop shadow around sheet geometry (pure QPainter, 120 FPS, zero QGraphicsEffect lag)

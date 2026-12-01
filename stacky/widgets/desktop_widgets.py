@@ -280,8 +280,8 @@ def _render_widget_glass_bg(
         grad.setColorAt(0.0, QColor(18, 19, 23, int(150 * op)))
         grad.setColorAt(1.0, QColor(8, 9, 11, int(155 * op)))
     else:
-        grad.setColorAt(0.0, QColor(38, 41, 48, int(150 * op)))
-        grad.setColorAt(1.0, QColor(24, 26, 31, int(155 * op)))
+        grad.setColorAt(0.0, QColor(36, 36, 39, int(154 * op)))
+        grad.setColorAt(1.0, QColor(28, 28, 31, int(160 * op)))
 
     p.fillPath(card_path, grad)
     draw_liquid_glass(p, card_path, card_rect, float(radius), theme)
@@ -345,6 +345,19 @@ def finish_widget_menu(win, menu, pos, config_key, extra_handler=None):
             print("Failed to open settings from widget:", e)
     elif act is common["close"]:
         win.close_widget()
+        # 关闭 = 真的禁用：只 hide 会让设置开关显示「开」却再也点不回来，
+        # 且 manager 仍持有隐藏对象，重新启用时不会重建。
+        cm = getattr(win, "config_manager", None)
+        getter = getattr(cm, f"get_{config_key}_config", None) if cm else None
+        setter = getattr(cm, f"set_{config_key}_config", None) if cm else None
+        if getter and setter:
+            cfg = getter()
+            cfg["enabled"] = False
+            setter(cfg)
+        mgr = getattr(win, "manager", None)
+        attr = f"{config_key}_window"
+        if mgr is not None and hasattr(mgr, attr):
+            setattr(mgr, attr, None)
     elif extra_handler:
         extra_handler(act)
 
@@ -556,10 +569,14 @@ class ResizableWidgetMixin:
         if not (event.buttons() & Qt.MouseButton.LeftButton):
             return False
         delta = event.globalPosition().toPoint() - self._resize_start_global
-        base_w = max(self.MIN_CARD_W, getattr(self, "_base_card_w", self._resize_start_size.width()))
-        base_h = max(self.MIN_CARD_H, getattr(self, "_base_card_h", self._resize_start_size.height()))
-        min_w, max_w = int(base_w * 0.9), int(base_w * 1.25)
-        min_h, max_h = int(base_h * 0.9), int(base_h * 1.25)
+        free_limits = getattr(self, "FREE_RESIZE_LIMITS", None)
+        if isinstance(free_limits, (tuple, list)) and len(free_limits) == 4:
+            min_w, max_w, min_h, max_h = (int(v) for v in free_limits)
+        else:
+            base_w = max(self.MIN_CARD_W, getattr(self, "_base_card_w", self._resize_start_size.width()))
+            base_h = max(self.MIN_CARD_H, getattr(self, "_base_card_h", self._resize_start_size.height()))
+            min_w, max_w = int(base_w * 0.9), int(base_w * 1.25)
+            min_h, max_h = int(base_h * 0.9), int(base_h * 1.25)
         self.card_w = max(min_w, min(max_w, self._resize_start_size.width() + delta.x()))
         self.card_h = max(min_h, min(max_h, self._resize_start_size.height() + delta.y()))
         self._update_window_size()

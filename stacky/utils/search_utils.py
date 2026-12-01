@@ -443,7 +443,7 @@ def execute_system_command(cmd_info: Dict[str, Any]) -> bool:
 # 5. Everything Local Disk Search Engine
 # ==========================================================
 
-_EVERYTHING_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_EVERYTHING_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]], int]] = {}
 _EVERYTHING_CACHE_TTL = 6.0  # seconds
 _EVERYTHING_CACHE_LOCK = threading.RLock()
 
@@ -459,15 +459,14 @@ def _log_search_error(query: str, exc: BaseException):
     except Exception:
         pass
 
-def search_everything_files(query: str, max_results: int = 12) -> List[Dict[str, Any]]:
+def search_everything_files_with_total(query: str, max_results: int = 12) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Queries local files and folders via Everything Win32 IPC.
-    Returns standard item dicts for instant launching and folder navigation.
+    Queries local files and folders via Everything Win32 IPC, returning (items, total_count).
     Features short-TTL query caching (6s) to eliminate redundant IPC traffic during live typing/backspacing.
     """
     q = (query or "").strip()
     if len(q) < 2:
-        return []
+        return [], 0
 
     cache_key = f"{q.lower()}|{max_results}"
     import time as _t
@@ -475,11 +474,14 @@ def search_everything_files(query: str, max_results: int = 12) -> List[Dict[str,
     with _EVERYTHING_CACHE_LOCK:
         cached = _EVERYTHING_CACHE.get(cache_key)
         if cached and (now - cached[0]) < _EVERYTHING_CACHE_TTL:
-            return [dict(x) for x in cached[1]]
+            return [dict(x) for x in cached[1]], int(cached[2])
 
     try:
-        from everything_ipc import search_files
-        raw_results = search_files(q, max_results=max_results)
+        import everything_ipc
+        client = everything_ipc.get_everything_client()
+        client._last_total_items = 0
+        raw_results = everything_ipc.search_files(q, max_results=max_results)
+        total_count = int(getattr(client, "_last_total_items", 0) or 0)
         items: List[Dict[str, Any]] = []
         for r in raw_results:
             items.append({
@@ -490,16 +492,25 @@ def search_everything_files(query: str, max_results: int = 12) -> List[Dict[str,
                 "is_folder": r["is_folder"],
                 "icon": "",
             })
+        total_count = max(total_count, len(items))
         # 空结果不缓存：否则 Everything 刚启动/索引未就绪时，6 秒内再怎么搜都是空
         if items:
             with _EVERYTHING_CACHE_LOCK:
                 if len(_EVERYTHING_CACHE) > 64:
                     _EVERYTHING_CACHE.clear()
-                _EVERYTHING_CACHE[cache_key] = (now, [dict(x) for x in items])
-        return items
+                _EVERYTHING_CACHE[cache_key] = (now, [dict(x) for x in items], total_count)
+        return items, total_count
     except Exception as exc:
         _log_search_error(q, exc)
-        return []
+        return [], 0
+
+def search_everything_files(query: str, max_results: int = 12) -> List[Dict[str, Any]]:
+    """
+    Queries local files and folders via Everything Win32 IPC.
+    Returns standard item dicts for instant launching and folder navigation.
+    """
+    items, _ = search_everything_files_with_total(query, max_results=max_results)
+    return items
 
 
 sys.modules.setdefault("search_utils", sys.modules[__name__])

@@ -447,7 +447,7 @@ class ShelfItemWidget(QFrame):
                 drag_pm.setDevicePixelRatio(dpr)
                 drag.setPixmap(drag_pm)
                 drag.setHotSpot(QPoint(20, 20))
-            drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+            drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
         self._drag_start_pos = None
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
@@ -1200,7 +1200,7 @@ class FileShelfWindow(QWidget):
         dpr = max(1.0, float(preview.devicePixelRatio() or 1.0))
         drag.setHotSpot(QPoint(int(round(preview.width() / dpr)) // 2, int(round(preview.height() / dpr)) // 2))
 
-        result = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+        result = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
 
     def _create_drag_preview(self, count: int) -> QPixmap:
         """Generates a stylish translucent card thumbnail for batch drag operation."""

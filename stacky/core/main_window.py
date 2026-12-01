@@ -3,10 +3,11 @@ import os
 import time
 import sys
 import ctypes
+import threading
 from ctypes import wintypes
 from typing import Dict, Any, List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Signal, QEvent, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import QObject, Qt, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Signal, QEvent, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import (
     QPainter, QPainterPath, QColor, QFont, QFontMetrics, QPen, QCursor, QAction, QActionGroup, QIcon, QPixmap
 )
@@ -462,6 +463,10 @@ class BigFolderWindow(QWidget):
         # 2. Folder Title Label
         title_text = self.get_display_title_text()
         self.title_label = FolderTitleLabel(title_text, parent=self)
+        # 隐藏标题（如展开抽屉时）保持占位尺寸，防止主布局重排导致桌面小文件夹上下跳动
+        _tl_sp = self.title_label.sizePolicy()
+        _tl_sp.setRetainSizeWhenHidden(True)
+        self.title_label.setSizePolicy(_tl_sp)
         self.title_label.set_layout_scale(s)
         self.title_label.setToolTip("点击展开 · 右键切换分类")
         self.title_label.request_click.connect(self.open_expanded_drawer)
@@ -551,6 +556,7 @@ class BigFolderWindow(QWidget):
             rows = max(1, min(9, (saved_size.height() - pad + gap) // (base + gap)))
         else:
             rows, cols = default_rows, default_cols
+
         slots = max(1, rows * cols)
         folder = self.get_current_folder()
         items = folder.get("items", []) if folder else []
@@ -639,6 +645,9 @@ class BigFolderWindow(QWidget):
         offset = self.active_page * total_slots
         open_mode_for_card = self.config_manager.get_open_mode_for_card()
         app_disp_mode = self.config_manager.get_app_display_mode()
+        if rows * cols > 9:
+            # 密集网格的槽位只有约 36px，名称会挤成一团；只留图标，悬停仍看 tooltip。
+            app_disp_mode = "large_icon"
         show_admin_b = self.config_manager.is_admin_badge_enabled()
         show_running_b = self.config_manager.is_running_badge_enabled()
 
@@ -876,6 +885,9 @@ class BigFolderWindow(QWidget):
         act_open_quick.triggered.connect(self.action_open_storage_dir)
 
         menu.addSeparator()
+        act_align = menu.addAction("立即优化布局")
+        act_align.triggered.connect(
+            lambda: self.manager.action_align_layout() if getattr(self, "manager", None) else None)
         act_drawer = menu.addAction("展开搜索")
         act_drawer.triggered.connect(lambda: self.open_expanded_drawer(show_search=True))
 
@@ -945,6 +957,7 @@ class BigFolderWindow(QWidget):
         if sender is not None and self.current_drawer is not None and sender is not self.current_drawer:
             return
         self.current_drawer = None
+        self.card.setGraphicsEffect(None)
         self.show()
         self.card.show()
         self.card.setVisible(True)
@@ -960,6 +973,7 @@ class BigFolderWindow(QWidget):
         if self.is_drawer_open():
             d = self.current_drawer
             self.current_drawer = None
+            self.card.setGraphicsEffect(None)
             try:
                 d.closed.disconnect(self.on_drawer_closed)
             except Exception:
@@ -1096,14 +1110,19 @@ class BigFolderWindow(QWidget):
         if self.is_drawer_open():
             d = self.current_drawer
             self.current_drawer = None
+            self.card.setGraphicsEffect(None)
             d.collapse_and_close()
             return
 
-        # 展开时标题会透过半透明抽屉形成重影；关闭时 on_drawer_closed 会恢复
+        # 展开时压淡原小卡片并隐藏标题，消除抽屉背后透出的双层重影（同时保持 isVisible() == True）
         overlay = getattr(self, "_page_turn_overlay", None)
         if overlay is not None:
             overlay.stop_and_hide()
         self.title_label.hide()
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        _card_fx = QGraphicsOpacityEffect(self.card)
+        _card_fx.setOpacity(0.0)
+        self.card.setGraphicsEffect(_card_fx)
 
         folder = self.get_current_folder()
         f_name = self.get_current_folder_name()
@@ -1577,9 +1596,8 @@ class BigFolderWindow(QWidget):
                 elif w_type == "everything":
                     mgr._on_everything_pos_changed(win.x(), win.y())
 
-        # 触发全局防重叠联动校验
-        mgr.validate_and_separate_all_desktop_cards(from_user=True)
-        mgr.separate_overlapping_cards()
+        # 只移动真正被本卡片压住的组件。全桌联动重排会改动无关卡片的已保存
+        # 坐标，改为由用户显式触发「对齐 / 整理」。
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1635,7 +1653,8 @@ class BigFolderWindow(QWidget):
             final_size = QSize(max(min_w, min(raw_w, max_w)), max(min_h, min(raw_h, max_h)))
             self.card.setFixedSize(final_size)
             self.adjustSize()
-            self.push_colliding_neighbors_away()
+            # 缩放过程中绝不联动其它组件：松手时统一避让一次，否则每帧都会
+            # 把邻居推开并热写 config，用户排好的桌面会被逐帧改掉。
             event.accept()
             return
 
@@ -2741,6 +2760,11 @@ class BigFolderWindow(QWidget):
         super().closeEvent(event)
 
 
+class _BatteryFeed(QObject):
+    """外设电量快照从后台线程回传主线程的桥。"""
+    updated = Signal(object)
+
+
 class BigFolderWindowManager:
     """
     Coordinates multiple independent BigFolderWindow instances across the desktop.
@@ -2798,6 +2822,12 @@ class BigFolderWindowManager:
         self.media_window = None
         self.everything_window = None
         self.file_shelf_window = None
+        self._battery_feed = None
+        self._battery_busy = False
+        self.home_cards = None
+        self.battery_panel = None
+        self.home_dock = None
+        self._home_timer = None
         self.is_zen_hidden = False
         self._zen_saved_windows = []
         self.layout_scale = 1.0
@@ -2812,6 +2842,15 @@ class BigFolderWindowManager:
         # 之后任意分辨率都按它等比换算，画布本身不随远程会话漂移。
         self._ensure_layout_canvas()
         self.layout_scale = layout_scale.scale_for_config(self.config_manager)
+        # 窗口创建前完成布局优化：新规格随窗口一起生效，不需要运行时强行改尺寸。
+        # 无头/自动化环境没有真实桌面，跳过，避免改写测试用的画布。
+        app = QApplication.instance()
+        headless = app is not None and app.platformName() == "offscreen"
+        if not headless and self.config_manager.get("layout_auto_optimize", False):
+            self.optimize_layout()
+        # 常用程序排到各分类前面；无计数时顺序不变，不会打乱原有排布。
+        if not headless and self.config_manager.get("frequent_first", True):
+            self.config_manager.sort_folders_by_usage()
         instances = self.config_manager.get_instances()
         if not instances:
             f_name = self.config_manager.get_active_folder_name()
@@ -2895,11 +2934,15 @@ class BigFolderWindowManager:
         if ev_cfg.get("enabled", True):
             self.init_everything_widget(ev_cfg)
 
+        # 8. 桌面模式三件套：独立建议卡片、右下角外设电量、二态 Dock
+        self._init_home_cards()
+        self._start_battery_feed()
+        self._init_launch_refresh()
+
         # 小组件基类默认 dark，启动时显式同步玻璃参数与用户主题
         self._apply_glass_to_widgets()
 
-        # 启动完全沿用 config 里保存的位置：自动整理会改写用户排好的桌面。
-        # 只在用户主动「对齐 / 整理」时写回；屏幕变化只做临时避让（persist=False）。
+        # 布局已按确定性网格优化并写盘；屏幕变化只做临时钳位，不写回。
         self.bind_all_widget_resizes()
         self._install_screen_watch()
         if self.layout_scale != 1.0:
@@ -2947,10 +2990,26 @@ class BigFolderWindowManager:
         cm.set("layout_screen_w", canvas[0], auto_save=False)
         cm.set("layout_screen_h", canvas[1], auto_save=True)
 
+    @staticmethod
+    def _clamp_widget_pos(x: int, y: int):
+        """屏外坐标不落到桌面：左上必须在可用区内，右下留一点余量。
+
+        旧版避让/分辨率换算会把负数写进 config，微件重启后仍在屏外，
+        看起来就是「隐藏后回不来」。这里只保证可见，不改用户排好的布局。
+        """
+        app = QApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is None:
+            return x, y
+        avail = screen.availableGeometry()
+        return (max(avail.left(), min(x, avail.right() - 120)),
+                max(avail.top(), min(y, avail.bottom() - 80)))
+
     def _widget_screen_pos(self, cfg, default_x: int, default_y: int):
         s = self.layout_scale
-        return (layout_scale.to_screen(int(cfg.get("x", default_x)), s),
-                layout_scale.to_screen(int(cfg.get("y", default_y)), s))
+        x = layout_scale.to_screen(int(cfg.get("x", default_x)), s)
+        y = layout_scale.to_screen(int(cfg.get("y", default_y)), s)
+        return self._clamp_widget_pos(x, y)
 
     def _apply_widget_glass(self, win, radius: Optional[int] = None,
                             opacity: Optional[float] = None, theme: Optional[str] = None):
@@ -2977,7 +3036,8 @@ class BigFolderWindowManager:
         eff_theme = str(self.config_manager.get("theme", "dark")) if theme is None else str(theme)
         self._last_glass_sig = (eff_r, round(eff_op, 3), eff_theme)
         for attr in ("weather_window", "clock_window", "monitor_window",
-                     "memo_window", "media_window", "everything_window", "file_shelf_window"):
+                     "memo_window", "media_window", "everything_window",
+                     "file_shelf_window", "home_cards", "battery_panel"):
             w = getattr(self, attr, None)
             if w is not None:
                 self._apply_widget_glass(w, eff_r, eff_op, eff_theme)
@@ -3133,12 +3193,427 @@ class BigFolderWindowManager:
         win.show()
         self.everything_window = win
 
+    def _home_automated(self) -> bool:
+        """自动化环境不把窗口挂到桌面 DefView，避免 Qt 销毁期崩溃。"""
+        instance = QApplication.instance()
+        return ("unittest" in sys.modules
+                or (instance is not None and instance.platformName() == "offscreen"))
+
+    def _home_card_pos(self, cfg, key, default_x, default_y):
+        pos = cfg.get(key)
+        s = self.layout_scale or 1.0
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            return (layout_scale.to_screen(int(pos[0]), s),
+                    layout_scale.to_screen(int(pos[1]), s))
+        return default_x, default_y
+
+    def _save_home_card_pos(self, key, x, y):
+        cfg = self.config_manager.get_home_cards_config()
+        s = self.layout_scale or 1.0
+        cfg[key] = [layout_scale.to_canvas(x, s), layout_scale.to_canvas(y, s)]
+        self.config_manager.set_home_cards_config(cfg)
+
+    def _save_home_card_size(self, key, w, h):
+        cfg = self.config_manager.get_home_cards_config()
+        s = self.layout_scale or 1.0
+        cfg[key] = [layout_scale.to_canvas(w, s), layout_scale.to_canvas(h, s)]
+        self.config_manager.set_home_cards_config(cfg)
+
+    def _home_dock_inset(self):
+        if not self.config_manager.get("dock_inset_enabled", True):
+            return 0
+        screen = QApplication.primaryScreen().availableGeometry()
+        cap = int(self.config_manager.get("dock_inset_cap", 72))
+        return desktop_layer.desktop_dock_inset(screen.width(), screen.height(), cap)
+
+    def _home_card_defaults(self, screen: QRect, s: float, inset: int):
+        """计算建议卡片与电量面板在当前屏幕下的默认尺寸与默认落点。"""
+        from home_cards import BatteryPanel
+        instances = self.config_manager.get_instances()
+        max_right = max((layout_scale.to_screen(int(i.get("pos_x", 0)), s)
+                         + layout_scale.to_screen(int(i.get("card_width", 248)), s)
+                         for i in instances), default=0)
+        min_top = min((layout_scale.to_screen(int(i.get("pos_y", 0)), s)
+                       for i in instances), default=0)
+        band_left = max(screen.left() + 16, max_right + 16)
+        width = max(300, min(388, screen.right() - band_left - 16))
+        suggest_def_size = (max(240, width - 48), max(180, layout_scale.to_screen(236, s)))
+        suggest_def_pos = (screen.right() - width - 16, screen.top() + min_top)
+        bat_def_w = layout_scale.to_screen(BatteryPanel.DEFAULT_W, s)
+        bat_def_h = layout_scale.to_screen(BatteryPanel.DEFAULT_H, s)
+        bat_def_pos = (
+            screen.right() - (bat_def_w + 48) - 16,
+            screen.bottom() - (bat_def_h + 48) - inset - 16,
+        )
+        return suggest_def_size, suggest_def_pos, (bat_def_w, bat_def_h), bat_def_pos
+
+    def _reposition_home_dock(self, inset: Optional[int] = None):
+        """始终按当前主屏可用区与外部 Dock 高度，将内置 Dock 居中贴底。"""
+        dock = getattr(self, "home_dock", None)
+        if dock is None:
+            return
+        app = QApplication.instance()
+        scr = app.primaryScreen() if app is not None else None
+        if scr is None:
+            return
+        screen = scr.availableGeometry()
+        if inset is None:
+            inset = self._home_dock_inset()
+        x = screen.left() + max(0, (screen.width() - dock.width()) // 2)
+        y = max(screen.top() + 8, screen.bottom() - dock.height() - inset - 8)
+        if dock.x() != x or dock.y() != y:
+            dock.move(x, y)
+
+    def _apply_home_cards_layout(self, reposition: bool = True):
+        """分辨率/DPI/可用区变化后，按画布基准同步重算桌面模式三件套的位置与尺寸。"""
+        app = QApplication.instance()
+        scr = app.primaryScreen() if app is not None else None
+        if scr is None:
+            return
+        screen = scr.availableGeometry()
+        s = self.layout_scale or 1.0
+        inset = self._home_dock_inset()
+        cfg = self.config_manager.get_home_cards_config()
+        suggest_def_size, suggest_def_pos, bat_def_size, bat_def_pos = (
+            self._home_card_defaults(screen, s, inset)
+        )
+
+        card = getattr(self, "home_cards", None)
+        if card is not None:
+            size = cfg.get("suggest_size")
+            if isinstance(size, (list, tuple)) and len(size) == 2:
+                card_w = layout_scale.to_screen(int(size[0]), s)
+                card_h = layout_scale.to_screen(int(size[1]), s)
+            else:
+                card_w, card_h = suggest_def_size
+            card.card_w, card.card_h = max(200, card_w), max(160, card_h)
+            card._update_window_size()
+            card.on_card_resized()
+            if reposition:
+                card.move(*self._home_card_pos(cfg, "suggest_pos", *suggest_def_pos))
+
+        panel = getattr(self, "battery_panel", None)
+        if panel is not None:
+            from home_cards import BatteryPanel
+            bsize = cfg.get("battery_size")
+            if isinstance(bsize, (list, tuple)) and len(bsize) == 2:
+                base_w = max(BatteryPanel.MIN_CARD_W, int(bsize[0]))
+                base_h = max(BatteryPanel.MIN_CARD_H, int(bsize[1]))
+                bat_w = layout_scale.to_screen(base_w, s)
+                bat_h = layout_scale.to_screen(base_h, s)
+            else:
+                bat_w, bat_h = bat_def_size
+            min_w = max(180, int(round(BatteryPanel.MIN_CARD_W * min(1.0, s))))
+            min_h = max(72, int(round(BatteryPanel.MIN_CARD_H * min(1.0, s))))
+            panel.card_w, panel.card_h = max(min_w, bat_w), max(min_h, bat_h)
+            panel._update_window_size()
+            panel.on_card_resized()
+            if reposition:
+                panel.move(*self._home_card_pos(cfg, "battery_pos", *bat_def_pos))
+
+        if reposition:
+            self._reposition_home_dock(inset)
+
+    def _collect_home_card_items(self):
+        """收集带分类名的真实应用条目，供情境建议加权推荐。"""
+        items = []
+        for folder in self.config_manager.get_folders():
+            fname = folder.get("name", "")
+            for item in folder.get("items", []):
+                if item.get("path"):
+                    entry = dict(item)
+                    entry["folder"] = fname
+                    items.append(entry)
+        return items
+
+    def _find_non_overlapping_home_pos(self, card_w: int, card_h: int, screen: QRect,
+                                       inset: int, preferred: tuple) -> tuple:
+        """为首次出现且未保存坐标的桌面建议卡/电量卡寻找不与任何现有文件夹或小组件重叠的空位。"""
+        win_w = card_w + 48
+        win_h = card_h + 48
+        occupied = []
+        for win in self.windows.values():
+            try:
+                if win.isVisible():
+                    occupied.append(win.frameGeometry().adjusted(-8, -8, 8, 8))
+            except Exception:
+                pass
+        for attr in ("weather_window", "clock_window", "monitor_window",
+                     "memo_window", "media_window", "everything_window", "file_shelf_window"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.isVisible():
+                        occupied.append(w.frameGeometry().adjusted(-8, -8, 8, 8))
+                except Exception:
+                    pass
+        other_hc = getattr(self, "home_cards", None)
+        if other_hc is not None:
+            try:
+                if other_hc.isVisible():
+                    occupied.append(other_hc.frameGeometry().adjusted(-8, -8, 8, 8))
+            except Exception:
+                pass
+
+        min_x = screen.left() + 8
+        max_x = max(min_x, screen.right() - win_w - 8)
+        min_y = screen.top() + 8
+        max_y = max(min_y, screen.bottom() - win_h - inset - 8)
+
+        def _is_free(px: int, py: int) -> bool:
+            cand = QRect(px, py, win_w, win_h)
+            return not any(cand.intersects(r) for r in occupied)
+
+        px0 = max(min_x, min(max_x, int(preferred[0])))
+        py0 = max(min_y, min(max_y, int(preferred[1])))
+        if _is_free(px0, py0):
+            return px0, py0
+
+        # 优先尝试右下角、中下方、左下角等自然落点，再按 24px 步长从下往上、从右往左扫描零重叠空位
+        candidates = [
+            (max_x, max_y),
+            ((min_x + max_x) // 2, max_y),
+            (min_x, max_y),
+        ]
+        for cx, cy in candidates:
+            if _is_free(cx, cy):
+                return cx, cy
+
+        step = 24
+        for cy in range(max_y, min_y - 1, -step):
+            for cx in range(max_x, min_x - 1, -step):
+                if _is_free(cx, cy):
+                    return cx, cy
+
+        # 若整屏极满无零重叠空位，选总重叠面积最小的位置
+        best_pos = (max_x, max_y)
+        best_area = None
+        for cy in range(max_y, min_y - 1, -48):
+            for cx in range(max_x, min_x - 1, -48):
+                cand = QRect(cx, cy, win_w, win_h)
+                area = 0
+                for r in occupied:
+                    inter = cand.intersected(r)
+                    if not inter.isEmpty():
+                        area += inter.width() * inter.height()
+                if best_area is None or area < best_area:
+                    best_area = area
+                    best_pos = (cx, cy)
+        return best_pos
+
+    def _create_standalone_battery_panel(self, cfg, screen: QRect, s: float, inset: int):
+        """按需创建独立外设电量卡（默认关闭，电量已内置于建议堆叠卡第 2 页）。"""
+        from home_cards import BatteryPanel
+        _, _, bat_def_size, bat_def_pos = self._home_card_defaults(screen, s, inset)
+        bsize = cfg.get("battery_size")
+        if isinstance(bsize, (list, tuple)) and len(bsize) == 2:
+            base_w = max(BatteryPanel.MIN_CARD_W, int(bsize[0]))
+            base_h = max(BatteryPanel.MIN_CARD_H, int(bsize[1]))
+            bat_w = layout_scale.to_screen(base_w, s)
+            bat_h = layout_scale.to_screen(base_h, s)
+        else:
+            bat_w, bat_h = bat_def_size
+        if not cfg.get("battery_pos"):
+            bat_def_pos = self._find_non_overlapping_home_pos(bat_w, bat_h, screen, inset, bat_def_pos)
+        panel = BatteryPanel(width=bat_w, height=bat_h,
+                             config_manager=self.config_manager, manager=self)
+        panel.locked = bool(cfg.get("locked", False))
+        panel.move(*self._home_card_pos(cfg, "battery_pos", *bat_def_pos))
+        panel.position_changed.connect(
+            lambda x, y: self._save_home_card_pos("battery_pos", x, y))
+        panel.resized.connect(
+            lambda w, h: self._save_home_card_size("battery_size", w, h))
+        panel.show()
+        if self._home_automated():
+            desktop_layer.bed_window_at_bottom(int(panel.winId()))
+        else:
+            desktop_layer.pin_to_desktop(int(panel.winId()))
+        self.battery_panel = panel
+        last_rows = getattr(self, "_last_battery_rows", None)
+        if last_rows:
+            panel.set_rows(last_rows)
+        return panel
+
+    def _init_home_cards(self):
+        cfg = self.config_manager.get_home_cards_config()
+        if not cfg.get("enabled", True):
+            return
+        from home_cards import SceneSuggestionCard
+        items = self._collect_home_card_items()
+        screen = QApplication.primaryScreen().availableGeometry()
+        s = self.layout_scale or 1.0
+        inset = self._home_dock_inset()
+
+        suggest_def_size, suggest_def_pos, _, _ = (
+            self._home_card_defaults(screen, s, inset)
+        )
+        size = cfg.get("suggest_size")
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            card_w = layout_scale.to_screen(int(size[0]), s)
+            card_h = layout_scale.to_screen(int(size[1]), s)
+        else:
+            card_w, card_h = suggest_def_size
+        if not cfg.get("suggest_pos"):
+            suggest_def_pos = self._find_non_overlapping_home_pos(
+                card_w, card_h, screen, inset, suggest_def_pos
+            )
+        card = SceneSuggestionCard(items, int(cfg.get("suggest_slots", 8)),
+                                   width=card_w, height=card_h,
+                                   config_manager=self.config_manager, manager=self)
+        card.locked = bool(cfg.get("locked", False))
+        card.move(*self._home_card_pos(cfg, "suggest_pos", *suggest_def_pos))
+        card.position_changed.connect(
+            lambda x, y: self._save_home_card_pos("suggest_pos", x, y))
+        card.resized.connect(
+            lambda w, h: self._save_home_card_size("suggest_size", w, h))
+        card.show()
+        if self._home_automated():
+            desktop_layer.bed_window_at_bottom(int(card.winId()))
+        else:
+            desktop_layer.pin_to_desktop(int(card.winId()))
+        self.home_cards = card
+        # 不再创建底部内置 Dock，避免与系统任务栏及外部悬浮栏冲突。
+        self.home_dock = None
+
+        if cfg.get("standalone_battery", False):
+            self._create_standalone_battery_panel(cfg, screen, s, inset)
+
+        timer = QTimer(card)
+        timer.setInterval(60 * 1000)
+        timer.timeout.connect(self._tick_home_cards)
+        timer.start()
+        self._home_timer = timer
+
+    def _tick_home_cards(self):
+        card = getattr(self, "home_cards", None)
+        if card is None:
+            return
+        if card.isVisible():
+            card.refresh()
+        # 桌面刷新 / Win+D 可能破坏着床，心跳里重新挂回壁纸层。
+        if not self._home_automated():
+            for attr in ("home_cards", "battery_panel"):
+                win = getattr(self, attr, None)
+                if win is not None and win.isVisible():
+                    desktop_layer.pin_to_desktop(int(win.winId()))
+
+    def set_standalone_battery_enabled(self, enabled: bool):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["standalone_battery"] = bool(enabled)
+        self.config_manager.set_home_cards_config(cfg)
+        panel = getattr(self, "battery_panel", None)
+        if enabled:
+            if panel is None:
+                screen = QApplication.primaryScreen().availableGeometry()
+                s = self.layout_scale or 1.0
+                self._create_standalone_battery_panel(cfg, screen, s, self._home_dock_inset())
+            else:
+                panel.show()
+        elif panel is not None:
+            panel.hide()
+
+    def set_home_cards_enabled(self, enabled: bool):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["enabled"] = bool(enabled)
+        self.config_manager.set_home_cards_config(cfg)
+        if enabled and getattr(self, "home_cards", None) is None:
+            self._init_home_cards()
+            return
+        card = getattr(self, "home_cards", None)
+        if card is not None:
+            card.setVisible(bool(enabled))
+        panel = getattr(self, "battery_panel", None)
+        if panel is not None:
+            panel.setVisible(bool(enabled and cfg.get("standalone_battery", False)))
+
+    def _start_battery_feed(self):
+        """电量两阶段采集：先毫秒级快源首屏秒出，再后台单次探针补全接收器设备。"""
+        self._battery_feed = _BatteryFeed()
+        self._battery_feed.updated.connect(self._on_battery_rows)
+        timer = QTimer(self._battery_feed)
+        timer.setInterval(5 * 60 * 1000)
+        timer.timeout.connect(self._refresh_battery)
+        timer.start()
+        first = QTimer(self._battery_feed)
+        first.setSingleShot(True)
+        first.timeout.connect(self._refresh_battery)
+        first.start(150)
+
+    def _refresh_battery(self):
+        if self._battery_busy:
+            return
+        self._battery_busy = True
+
+        def work():
+            from peripheral_battery import snapshot, snapshot_fast
+            low_th = int(self.config_manager.get_home_cards_config().get("battery_low", 20))
+            try:
+                fast_rows = snapshot_fast(low_th)
+                if self._battery_feed is not None and fast_rows:
+                    self._battery_feed.updated.emit(fast_rows)
+            except Exception:
+                pass
+            try:
+                rows = snapshot(None, low_th, retry_probe=False)
+            except Exception:
+                rows = []
+            finally:
+                self._battery_busy = False
+            if self._battery_feed is not None:
+                self._battery_feed.updated.emit(rows)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _init_launch_refresh(self):
+        """注册程序启动监听：每次点击启动后 1.2s 防抖静默刷新常用置顶与建议卡片。"""
+        self._frequent_refresh_timer = QTimer()
+        self._frequent_refresh_timer.setSingleShot(True)
+        self._frequent_refresh_timer.setInterval(1200)
+        self._frequent_refresh_timer.timeout.connect(self._refresh_frequent_first)
+        try:
+            import usage_tracker
+            usage_tracker.add_launch_listener(self._on_app_launched)
+        except Exception:
+            pass
+
+    def _on_app_launched(self, _path: str = ""):
+        timer = getattr(self, "_frequent_refresh_timer", None)
+        if timer is None:
+            return
+        try:
+            QTimer.singleShot(0, timer.start)
+        except Exception:
+            pass
+
+    def _refresh_frequent_first(self):
+        """文件夹内部智能推荐：常用项提到第一页，两边（卡片/抽屉）同时生效。"""
+        if self.config_manager.get("frequent_first", True):
+            if self.config_manager.sort_folders_by_usage():
+                for win in self.windows.values():
+                    win.rebuild_grid()
+        # 无论是否开启文件夹内自动置顶，独立「建议卡片」都实时同步最新使用记录
+        card = getattr(self, "home_cards", None)
+        if card is not None:
+            card.set_items(self._collect_home_card_items())
+
+    def _on_battery_rows(self, rows):
+        self._battery_busy = False
+        self._last_battery_rows = list(rows or [])
+        card = getattr(self, "home_cards", None)
+        if card is not None and hasattr(card, "set_battery_rows"):
+            card.set_battery_rows(self._last_battery_rows)
+        panel = getattr(self, "battery_panel", None)
+        if panel is not None:
+            panel.set_rows(self._last_battery_rows)
+        self._refresh_frequent_first()
+
     # --- 位置回写：显示坐标反算回布局画布 ---
     def _persist_widget_pos(self, key: str, x: int, y: int):
         s = self.layout_scale
+        cx, cy = self._clamp_widget_pos(x, y)
         cfg = getattr(self.config_manager, f"get_{key}_config")()
-        cfg["x"] = layout_scale.to_canvas(x, s)
-        cfg["y"] = layout_scale.to_canvas(y, s)
+        cfg["x"] = layout_scale.to_canvas(cx, s)
+        cfg["y"] = layout_scale.to_canvas(cy, s)
         getattr(self.config_manager, f"set_{key}_config")(cfg)
 
     def _on_weather_pos_changed(self, x, y):
@@ -3227,8 +3702,7 @@ class BigFolderWindowManager:
                     setter(cfg)
                     _win._layout_base_w = cfg["width"]
                     _win._layout_base_h = cfg["height"]
-                # 换尺寸后卡片可能压到邻居或落在网格外，立刻按网格重新落位
-                self.snap_widget_to_grid(_win, _key)
+                # 只记录尺寸：缩放不该顺带把组件吸附到别的位置
 
             win.resized.connect(save)
             getter = getattr(self.config_manager, f"get_{key}_config", None)
@@ -3281,7 +3755,8 @@ class BigFolderWindowManager:
     def _widget_targets(self):
         targets = list(self.windows.values())
         for attr in ("weather_window", "clock_window", "monitor_window",
-                     "memo_window", "media_window", "everything_window"):
+                     "memo_window", "media_window", "everything_window",
+                     "home_cards", "battery_panel"):
             widget = getattr(self, attr, None)
             if widget is not None:
                 targets.append(widget)
@@ -3375,9 +3850,17 @@ class BigFolderWindowManager:
         screen = QApplication.primaryScreen() if app else None
         if screen is None:
             return
+        avail = screen.availableGeometry()
+        prev_geo = getattr(self, "_last_screen_geo", None)
+        if prev_geo is not None and prev_geo != avail:
+            # 开机分辨率/任务栏延迟稳定且未发几何信号时，兜底触发整桌重算
+            self._reflow_for_screen_change()
+            return
         if self._any_window_outside():
-            self._clamp_all_to_screen()
-            self._last_screen_geo = screen.availableGeometry()
+            # 只把越界窗口夹回来；全桌拆重叠/微件让位会周期性搬动布局。
+            self._clamp_once()
+            self._last_screen_geo = avail
+        self._reposition_home_dock()
 
     def apply_layout_scale(self):
         """按当前屏幕重算所有桌面元素的显示坐标与尺寸。
@@ -3413,6 +3896,7 @@ class BigFolderWindowManager:
                 if hasattr(win, "on_card_resized"):
                     win.on_card_resized()
 
+        self._apply_home_cards_layout(reposition=not hidden)
         self._apply_glass_to_widgets()
 
         if hidden and old_s and new_s != old_s:
@@ -3438,9 +3922,9 @@ class BigFolderWindowManager:
         self._last_all_screen_geos = all_geoms
         if primary_changed:
             self.apply_layout_scale()
-        # 等比缩放后相对布局不变；只有真的越出各自所在屏幕才做临时钳位
+        # 等比缩放后相对布局不变；只有真的越出各自所在屏幕才钳位该窗口
         if self._any_window_outside():
-            self._clamp_all_to_screen()
+            self._clamp_once()
 
     @staticmethod
     def _find_free_desktop_slot(size: QSize, occupied, avail: QRect, gap: int = 16,
@@ -3660,6 +4144,118 @@ class BigFolderWindowManager:
             obstacles.append(target)
         return moved
 
+    _GRID_CELL_W = 300
+    _GRID_CELL_H = 320
+    _GRID_ITEM_H = 308          # 统一规格后卡片窗口的实际高度
+    _GRID_GAP = 16
+    _GRID_MARGIN = 16
+    _GRID_MAX_COLS = 5
+
+    def optimize_layout(self) -> int:
+        """确定性网格优化：统一卡片规格、等距留白，微件一起排进网格。
+
+        只改 config，启动时在窗口创建前调用。每次结果完全一致，不会逐帧漂移；
+        小屏/远程会话跳过，避免把布局挤到屏外。锁定的卡片保留坐标但占住格位。
+        """
+        cm = self.config_manager
+        app = QApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1032)
+        geo = screen.geometry() if screen is not None else QRect(0, 0, 1920, 1080)
+        if avail.width() < 1200 or avail.height() < 700:
+            return 0
+
+        # 底部常驻悬浮栏不走 appbar 时 availableGeometry 不会收缩，补一段安全区。
+        # 顶部全宽状态条已由 availableGeometry 处理；透明容器不重复计入。
+        dock_inset = 0
+        if cm.get("dock_inset_enabled", True):
+            dock_inset = desktop_layer.desktop_dock_inset(
+                geo.width(), geo.height(), int(cm.get("dock_inset_cap", 72)))
+        safe_top = avail.top() + self._GRID_MARGIN
+        safe_bottom = avail.bottom() - dock_inset - self._GRID_MARGIN
+        safe_h = max(1, safe_bottom - safe_top)
+
+        items = [("folder", inst.get("instance_id"), inst) for inst in cm.get_instances()]
+        for key in ("weather", "clock", "monitor", "memo", "media", "everything"):
+            getter = getattr(cm, f"get_{key}_config", None)
+            if getter is None:
+                continue
+            cfg = getter()
+            if isinstance(cfg, dict) and cfg.get("enabled", False):
+                items.append(("widget", key, cfg))
+        if not items:
+            return 0
+
+        step_x = self._GRID_CELL_W + self._GRID_GAP
+        step_y = self._GRID_CELL_H + self._GRID_GAP
+        max_cols = min(self._GRID_MAX_COLS,
+                       max(1, (avail.width() - 2 * self._GRID_MARGIN + self._GRID_GAP) // step_x))
+        # 安全区不够时按「卡片高 + 最小净间隙」算可容纳行数，不改卡片尺寸。
+        max_rows = max(1, (safe_h - self._GRID_ITEM_H) // (self._GRID_ITEM_H + 8) + 1)
+        n = len(items)
+        # 选让空格最少的列数：12 项排 4x3 满格，而不是 5+5+2 让右下空一片。
+        cols, rows = max_cols, max(1, (n + max_cols - 1) // max_cols)
+        best = None
+        for c in range(1, max_cols + 1):
+            r = max(1, (n + c - 1) // c)
+            if r > max_rows:
+                continue
+            score = (r * c - n, r)   # 空格少优先，其次行数少
+            if best is None or score < best[0]:
+                best = (score, c, r)
+        if best is not None:
+            cols, rows = best[1], best[2]
+        grid_w = cols * self._GRID_CELL_W + (cols - 1) * self._GRID_GAP
+        # 安全区被上下保留区压缩时只收紧行距，保持列数与卡片规格不变。
+        step_y_eff = step_y
+        if rows > 1:
+            step_y_eff = min(step_y, (safe_h - self._GRID_ITEM_H) // (rows - 1))
+        grid_h = (rows - 1) * step_y_eff + self._GRID_ITEM_H
+        origin_x = avail.left() + max(self._GRID_MARGIN, (avail.width() - grid_w) // 2)
+        origin_y = safe_top + max(0, (safe_h - grid_h) // 2)
+        s = self.layout_scale or 1.0
+
+        moved = 0
+        for i, (kind, ident, cfg) in enumerate(items):
+            x = origin_x + (i % cols) * step_x
+            y = origin_y + (i // cols) * step_y_eff
+            cx, cy = layout_scale.to_canvas(x, s), layout_scale.to_canvas(y, s)
+            if kind == "folder":
+                if cfg.get("locked"):
+                    continue
+                cm.update_instance(ident, {
+                    "pos_x": cx, "pos_y": cy,
+                    "rows": 3, "cols": 3,
+                    "card_width": 248, "card_height": 248,
+                }, auto_save=False)
+            else:
+                cfg["x"], cfg["y"] = cx, cy
+                getattr(cm, f"set_{ident}_config")(cfg, auto_save=False)
+            moved += 1
+        if moved:
+            cm.save()
+        return moved
+
+    def action_align_layout(self):
+        """立即优化：按频率排序 + 网格重排，写盘后同步刷新界面。"""
+        self.config_manager.sort_folders_by_usage()
+        self.optimize_layout()
+        cm = self.config_manager
+        for win in self.windows.values():
+            win.rebuild_grid()
+        s = self.layout_scale or 1.0
+        for inst_id, win in self.windows.items():
+            inst = cm.get_instance(inst_id)
+            if inst is not None:
+                win.move(layout_scale.to_screen(int(inst.get("pos_x", 0)), s),
+                         layout_scale.to_screen(int(inst.get("pos_y", 0)), s))
+        for key, attr in (("weather", "weather_window"), ("clock", "clock_window"),
+                          ("monitor", "monitor_window"), ("memo", "memo_window"),
+                          ("media", "media_window"), ("everything", "everything_window")):
+            win = getattr(self, attr, None)
+            if win is not None:
+                win.move(self._widget_screen_pos(getattr(cm, f"get_{key}_config")(), 0, 0))
+
     def snap_widget_to_grid(self, win, w_type: str) -> bool:
         """单个组件（改尺寸后用）重新落到网格线上的空位。"""
         from desktop_widgets import MARGIN_SHADOW
@@ -3751,7 +4347,8 @@ class BigFolderWindowManager:
         """
         all_widgets = list(self.windows.values())
         for attr in ("weather_window", "clock_window", "monitor_window", "memo_window",
-                     "media_window", "everything_window", "file_shelf_window"):
+                     "media_window", "everything_window", "file_shelf_window",
+                     "home_cards", "battery_panel", "home_dock"):
             widget = getattr(self, attr, None)
             if widget:
                 all_widgets.append(widget)
@@ -4021,6 +4618,18 @@ class BigFolderWindowManager:
             primary.action_tidy_desktop(auto_categorize=auto_categorize)
 
     def close_all(self):
+        try:
+            import usage_tracker
+            usage_tracker.remove_launch_listener(self._on_app_launched)
+        except Exception:
+            pass
+        if getattr(self, "_frequent_refresh_timer", None) is not None:
+            try:
+                self._frequent_refresh_timer.stop()
+            except Exception:
+                pass
+            self._frequent_refresh_timer = None
+
         if getattr(self, "_clamp_timer", None) is not None:
             try:
                 self._clamp_timer.stop()

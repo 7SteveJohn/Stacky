@@ -25,10 +25,11 @@ from icon_utils import (
     create_squircle_path, parse_dropped_mime_data, is_drop_acceptable,
     extract_site_name_from_url, is_internal_item_drag,
     mark_cross_folder_drop, consume_cross_folder_drop, STACKY_ITEM_MIME,
-    draw_liquid_glass
+    draw_liquid_glass, open_dropped_with_program, is_open_drop_target
 )
 import ui_kit
 from web_dialog import AddWebBookmarkDialog
+from usage_tracker import record_launch
 
 
 _FALLBACK_ADMIN_EXES = {"regedit.exe", "taskmgr.exe", "mmc.exe", "dism++.exe"}
@@ -243,6 +244,8 @@ def safe_launch_target(raw_path: str, args: str = "") -> None:
     """Safely launch an application, shortcut, file, or URL via Win32 ShellExecuteW without shell=True."""
     if not raw_path:
         return
+    # 统一启动入口：卡片、展开抽屉、右键都走这里，一处记全。
+    record_launch(raw_path)
     real_p = resolve_actual_path(raw_path).strip('"')
     clean_args = (args or "").strip()
 
@@ -278,6 +281,7 @@ def run_as_admin(file_path: str, args: str = "") -> bool:
     target_path = resolve_shortcut_target(file_path).strip('\"')
     if not target_path or not os.path.exists(target_path):
         return False
+    record_launch(file_path)
     try:
         with _clean_child_env_context():
             res = ctypes.windll.shell32.ShellExecuteW(None, "runas", target_path, args, None, 1)
@@ -846,25 +850,34 @@ class AppSlotWidget(QWidget):
         if hasattr(win, "_internal_slot_drag_handled"):
             win._internal_slot_drag_handled = False
 
-        action = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+        # LinkAction 必须给：桌面快捷方式、卸载工具图标等 shell 目标只接受链接语义，
+        # 少了它会被当成 IgnoreAction，看起来就是「拖过去没反应」。
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
 
-        was_internal = (
-            consume_cross_folder_drop(drag_token)
-            or getattr(win, "_internal_slot_drag_handled", False)
-        )
+        consume_cross_folder_drop(drag_token)
         if hasattr(win, "_internal_slot_drag_handled"):
             win._internal_slot_drag_handled = False
 
-        if not was_internal:
-            if action == Qt.DropAction.IgnoreAction and _is_drag_cancelled_by_user():
-                return
-            # Dropped outside this folder window (e.g. onto Windows Desktop or Explorer)
-            is_outside = not win.geometry().contains(QCursor.pos()) if hasattr(win, "geometry") else True
-            if action != Qt.DropAction.IgnoreAction or is_outside:
-                if hasattr(win, "on_request_move_to_desktop"):
-                    win.on_request_move_to_desktop(real_path)
+        # 外部目标已自行处理拖放，这里绝不再搬动源文件：抢在目标读取路径之前
+        # 把文件移回桌面会破坏它的语义，还会凭空多出一个桌面图标。
+        # 「移到桌面」改由右键菜单显式触发。
+
+    def _is_open_target_drag(self, mime_data) -> bool:
+        """本槽位是 shell 可打开的目标，且确实有东西被拖进来。"""
+        if not is_open_drop_target(self.item_data):
+            return False
+        return bool(mime_data and (mime_data.hasFormat(STACKY_ITEM_MIME) or mime_data.hasUrls()))
+
+    @staticmethod
+    def _accept_open_target(event):
+        # LinkAction 不带「复制 +」标记：这次拖放既不复制也不移动，交给目标处理。
+        event.setDropAction(Qt.DropAction.LinkAction)
+        event.accept()
 
     def dragEnterEvent(self, event):
+        if self._is_open_target_drag(event.mimeData()):
+            self._accept_open_target(event)
+            return
         win = self.window()
         if hasattr(win, "start_drag_hover_timer") and is_drop_acceptable(event.mimeData()):
             win.start_drag_hover_timer(event.mimeData())
@@ -874,6 +887,14 @@ class AppSlotWidget(QWidget):
             event.acceptProposedAction()
         else:
             event.ignore()
+
+    def dragMoveEvent(self, event):
+        # 槽位若不自己吞掉 dragMove，事件会冒泡到卡片窗口，那里
+        # acceptProposedAction() 会把动作改回 Copy，光标一直显示「复制」。
+        if self._is_open_target_drag(event.mimeData()):
+            self._accept_open_target(event)
+            return
+        super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event):
         self.is_hovered = False
@@ -889,6 +910,12 @@ class AppSlotWidget(QWidget):
         win = self.window()
         if hasattr(win, "cancel_drag_hover_timer"):
             win.cancel_drag_hover_timer()
+
+        # 原生桌面语义：拖到卡片里的程序图标上 = 用该程序打开它。
+        # 必须在换位/收纳分支之前，否则会被当成「把文件塞进这个槽位」。
+        if open_dropped_with_program(event.mimeData(), self.item_data):
+            self._accept_open_target(event)
+            return
 
         # 优先处理结构化拖拽 payload (支持跨文件夹转移与同文件夹重排)
         if event.mimeData().hasFormat(STACKY_ITEM_MIME):

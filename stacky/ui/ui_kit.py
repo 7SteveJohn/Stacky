@@ -24,16 +24,17 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QRadioButton
 # =========================================================================
 # 1. Windows CJK 优先清晰字体栈
 # =========================================================================
-UI_FONT_FAMILIES = ["Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI"]
-UI_FONT_CSS = '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+UI_FONT_FAMILIES = ["Microsoft YaHei UI", "Segoe UI", "Segoe UI Variable Text"]
+UI_FONT_CSS = '"Microsoft YaHei UI", "Segoe UI", sans-serif'
 
 
 def ui_font(pixel_size: int = 13, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    """构建抗锯齿、西文数字与中文笔画均衡的全局 UI 字体。"""
+    """构建像素对齐、笔画饱满的全局 UI 字体。"""
     font = QFont()
     font.setFamilies(UI_FONT_FAMILIES)
     font.setPixelSize(max(8, int(pixel_size)))
     font.setWeight(weight)
+    font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
     font.setStyleStrategy(
         QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality
     )
@@ -88,8 +89,8 @@ def apply_win11_window_chrome(widget, theme: str = "dark") -> bool:
         caption_ref = 0x000A0807  # #07080a
         text_ref = 0x00F2F0EE     # #eef0f2
     else:
-        caption_ref = 0x00181311  # #111318
-        text_ref = 0x00F2F0EE     # #eef0f2
+        caption_ref = 0x001E1C1C  # #1c1c1e 温润石墨炭灰
+        text_ref = 0x00FFFFFF     # #ffffff
 
     dark_val = ctypes.c_int(0 if is_light else 1)
     corner_val = ctypes.c_int(DWMWCP_ROUND)
@@ -315,20 +316,20 @@ def light_text(dark_color: str) -> str:
 # =========================================================================
 _THEME_TOKENS = {
     "dark": {
-        "surface_top": "#171a21",
-        "surface_bottom": "#111318",
-        "border_hi": "rgba(255, 255, 255, 38)",
-        "text_primary": "#f8fafc",
-        "text_secondary": "#cbd5e1",
-        "text_muted": "#94a3b8",
-        "well_bg": "rgba(255, 255, 255, 16)",
-        "well_hover_bg": "rgba(255, 255, 255, 28)",
-        "well_border": "rgba(255, 255, 255, 26)",
-        "badge_bg": "rgba(59, 130, 246, 42)",
-        "badge_fg": "#60a5fa",
-        "dialog_top": "#171a21",
-        "dialog_bottom": "#111318",
-        "accent": "#3b82f6",
+        "surface_top": "#242427",
+        "surface_bottom": "#1c1c1e",
+        "border_hi": "rgba(255, 255, 255, 16)",
+        "text_primary": "#f5f5f7",
+        "text_secondary": "#c8c8cc",
+        "text_muted": "#8e8e93",
+        "well_bg": "rgba(255, 255, 255, 12)",
+        "well_hover_bg": "rgba(255, 255, 255, 20)",
+        "well_border": "rgba(255, 255, 255, 14)",
+        "badge_bg": "rgba(255, 255, 255, 14)",
+        "badge_fg": "#b8b8be",
+        "dialog_top": "#242427",
+        "dialog_bottom": "#1c1c1e",
+        "accent": "#5e9cf5",
     },
     "light": {
         "surface_top": "#ffffff",
@@ -391,29 +392,29 @@ def menu_qss(theme: str = "dark") -> str:
         disabled_fg = "#64748b"
         sep = "rgba(255, 255, 255, 24)"
     else:
-        bg = "rgba(24, 26, 34, 248)"
-        fg = "#f5f5f7"
-        border = "rgba(255, 255, 255, 42)"
-        hover_bg = "rgba(255, 255, 255, 40)"
+        bg = "rgba(44, 44, 44, 248)"
+        fg = "#f5f5f5"
+        border = "rgba(255, 255, 255, 22)"
+        hover_bg = "rgba(255, 255, 255, 22)"
         hover_fg = "#ffffff"
-        disabled_fg = "#6b7280"
-        sep = "rgba(255, 255, 255, 26)"
+        disabled_fg = "#7a7a7a"
+        sep = "rgba(255, 255, 255, 16)"
 
     return f"""
 QMenu {{
     background-color: {bg};
     color: {fg};
     border: 1px solid {border};
-    border-radius: 10px;
-    padding: 6px;
+    border-radius: 8px;
+    padding: 5px;
     font-family: {UI_FONT_CSS};
     font-size: 13px;
 }}
 QMenu::item {{
     background-color: transparent;
     color: {fg};
-    padding: 7px 18px;
-    border-radius: 6px;
+    padding: 6px 16px;
+    border-radius: 5px;
     margin: 1px 2px;
 }}
 QMenu::item:selected {{
@@ -486,7 +487,7 @@ def _paint_flat_checkable(widget, is_radio: bool):
 
     is_light = _is_widget_light_theme(widget)
     checked, enabled = widget.isChecked(), widget.isEnabled()
-    accent = QColor("#2563eb" if is_light else "#3b82f6")
+    accent = QColor("#005fb8" if is_light else "#5e9cf5")
 
     if is_light:
         if not enabled:
@@ -549,12 +550,26 @@ def _paint_flat_checkable(widget, is_radio: bool):
     p.end()
 
 
+def _flat_checkable_size_hint(widget) -> QSize:
+    fm = QFontMetrics(widget.font())
+    txt = widget.text()
+    w = 16 + (9 + fm.horizontalAdvance(txt) + 8 if txt else 2)
+    h = max(24, fm.height() + 6)
+    return QSize(w, h)
+
+
 class FlatRadioButton(QRadioButton):
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFont(ui_font(13))
+
+    def sizeHint(self) -> QSize:
+        return _flat_checkable_size_hint(self)
+
+    def minimumSizeHint(self) -> QSize:
+        return _flat_checkable_size_hint(self)
 
     def paintEvent(self, event):
         _paint_flat_checkable(self, True)
@@ -566,6 +581,12 @@ class FlatCheckBox(QCheckBox):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFont(ui_font(13))
+
+    def sizeHint(self) -> QSize:
+        return _flat_checkable_size_hint(self)
+
+    def minimumSizeHint(self) -> QSize:
+        return _flat_checkable_size_hint(self)
 
     def paintEvent(self, event):
         _paint_flat_checkable(self, False)
@@ -691,7 +712,10 @@ class ToggleSwitch(QCheckBox):
         radius = th / 2.0
 
         # 1. 胶囊底轨颜色（随动画进度平滑过渡）
-        on_color = QColor("#2563eb" if hovered else "#3b82f6")
+        if is_light:
+            on_color = QColor("#005fb8" if not hovered else "#0053a6")
+        else:
+            on_color = QColor("#5e9cf5" if not hovered else "#4d8ce8")
         if not enabled:
             on_color.setAlpha(115)
 
