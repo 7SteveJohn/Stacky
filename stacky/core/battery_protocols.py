@@ -774,14 +774,13 @@ def read_hollyland_lark_hid() -> List[Dict]:
                         if okr and g.value >= 16:
                             raw = bytes(bi[:16])
                             if raw[0] == 85 and raw[1] == 0xBB and raw[2] == 0xDD:
-                                # raw[9] 为发射端精确电量百分比（如 0x5d=93%），raw[14] 为档位（2=正常, 1=低电, 0=离线）
-                                st = raw[14]
-                                pct_raw = raw[9]
-                                if st in (1, 2):
-                                    pct = int(pct_raw) if 1 <= pct_raw <= 100 else (15 if st == 1 else 100)
+                                # raw[7] 为发射端在线标志（1=已连接, 0=离线），raw[9] 为精确电量百分比（1..100）
+                                online = (raw[7] != 0)
+                                pct_raw = int(raw[9])
+                                if online and 1 <= pct_raw <= 100:
                                     out.append({
                                         "name": pname or "Wireless Microphone",
-                                        "percent": pct,
+                                        "percent": pct_raw,
                                         "kind": "麦克风",
                                         "source": "hid",
                                     })
