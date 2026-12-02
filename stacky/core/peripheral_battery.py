@@ -43,9 +43,13 @@ def _infer_kind(name: str, fallback: str = "无线外设") -> str:
 
 def _merge_discovered(rows: Dict[str, Dict], items: List[Dict]) -> None:
     for r in items:
+        for ek in r.get("evict_keys") or ():
+            _LAST_GOOD.pop(ek, None)
+        if r.get("offline"):
+            continue
         raw_label = r.get("name", "")
         label = "蓝牙音频设备" if _is_generic_bt_role(raw_label) else _proto.clean_device_name(raw_label)
-        key = _proto.normalize_device_key(label)
+        key = r.get("key") or _proto.normalize_device_key(label)
         pct = r.get("percent")
         if pct is not None and not (0 <= int(pct) <= 100):
             pct = None

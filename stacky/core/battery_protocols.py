@@ -774,15 +774,49 @@ def read_hollyland_lark_hid() -> List[Dict]:
                         if okr and g.value >= 16:
                             raw = bytes(bi[:16])
                             if raw[0] == 85 and raw[1] == 0xBB and raw[2] == 0xDD:
-                                # raw[7] 为发射端在线标志（1=已连接, 0=离线），raw[9] 为精确电量百分比（1..100）
-                                online = (raw[7] != 0)
-                                pct_raw = int(raw[9])
-                                if online and 1 <= pct_raw <= 100:
+                                # raw[7]/raw[8] 分别为 TX1/TX2 在线标志（1=已连接, 0=离线）
+                                # raw[9]/raw[10] 分别为 TX1/TX2 精确电量百分比（1..100）
+                                base_name = pname or "Wireless Microphone"
+                                base_key = normalize_device_key(clean_device_name(base_name))
+                                tx_states = [
+                                    (1, raw[7] != 0, int(raw[9])),
+                                    (2, raw[8] != 0, int(raw[10])),
+                                ]
+                                active = [
+                                    (slot, pct) for slot, online, pct in tx_states
+                                    if online and 1 <= pct <= 100
+                                ]
+                                any_online = any(online for _, online, _ in tx_states)
+                                if len(active) == 1:
+                                    slot, pct = active[0]
                                     out.append({
-                                        "name": pname or "Wireless Microphone",
-                                        "percent": pct_raw,
+                                        "key": base_key,
+                                        "name": f"{base_name} (TX{slot})",
+                                        "percent": pct,
                                         "kind": "麦克风",
                                         "source": "hid",
+                                        "evict_keys": [f"{base_key}tx1", f"{base_key}tx2"],
+                                    })
+                                elif len(active) >= 2:
+                                    out.append({
+                                        "key": base_key,
+                                        "name": f"{base_name} (TX{active[0][0]})",
+                                        "percent": active[0][1],
+                                        "kind": "麦克风",
+                                        "source": "hid",
+                                    })
+                                    out.append({
+                                        "key": f"{base_key}tx{active[1][0]}",
+                                        "name": f"{base_name} (TX{active[1][0]})",
+                                        "percent": active[1][1],
+                                        "kind": "麦克风",
+                                        "source": "hid",
+                                    })
+                                elif not any_online:
+                                    # 接收器在线且明确回报全部发射端离线，立即清除旧缓存避免残留
+                                    out.append({
+                                        "offline": True,
+                                        "evict_keys": [base_key, f"{base_key}tx1", f"{base_key}tx2"],
                                     })
                                 break
                 finally:
