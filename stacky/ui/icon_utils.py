@@ -1398,6 +1398,9 @@ def open_dropped_with_program(mime_data, target_item) -> bool:
     src = dropped_source_path(mime_data)
     if not src:
         return False
+    # 桌面/外部快捷方式拖到卡片图标上时，始终走收纳或覆盖更新，不交给目标程序“打开快捷方式”
+    if os.path.splitext(src)[1].lower() in (".lnk", ".url"):
+        return False
     target = resolve_actual_path((target_item.get("path") or "").strip().strip('"'))
     source = resolve_actual_path(src)
     if not target or not source:
@@ -1532,6 +1535,73 @@ def clear_in_memory_pixmap_cache():
     """Clears L1 in-memory pixmap cache to release GDI/GPU bitmap memory during idle state."""
     with _PIXMAP_CACHE_LOCK:
         _IN_MEMORY_PIXMAP_CACHE.clear()
+
+
+def invalidate_icon_cache_for_path(file_path: str):
+    """失效指定路径（含解析后目标路径）对应的 L1 内存图标缓存与磁盘 PNG 缓存。"""
+    if not file_path:
+        return
+    clean_input = file_path.strip().strip('"')
+    if not clean_input:
+        return
+    real_path = resolve_actual_path(clean_input)
+
+    def _norm_variants(p: str):
+        vals = set()
+        if not p:
+            return vals
+        vals.add(os.path.normcase(p))
+        try:
+            vals.add(os.path.normcase(os.path.abspath(p)))
+        except Exception:
+            pass
+        return vals
+
+    match_norms = _norm_variants(clean_input) | _norm_variants(real_path)
+    disk_targets = set()
+
+    with _PIXMAP_CACHE_LOCK:
+        for key in list(_IN_MEMORY_PIXMAP_CACHE.keys()):
+            parts = key.split("|")
+            first_seg = parts[0] if parts else ""
+            seg_norms = _norm_variants(first_seg)
+            if first_seg:
+                try:
+                    seg_norms |= _norm_variants(resolve_actual_path(first_seg))
+                except Exception:
+                    pass
+            if seg_norms & match_norms:
+                _IN_MEMORY_PIXMAP_CACHE.pop(key, None)
+                if len(parts) >= 4:
+                    custom_p = resolve_actual_path(parts[1]) if parts[1] else ""
+                    disp_l = (parts[2] or "").strip().lower()
+                    tsize_s = str(parts[3])
+                    for rp in {real_path, clean_input}:
+                        if rp:
+                            ck = hashlib.md5(
+                                f"{rp}|{custom_p}|{disp_l}|{tsize_s}|v5_native".encode("utf-8", "ignore")
+                            ).hexdigest()
+                            disk_targets.add(os.path.join(CACHE_DIR, f"{ck}.png"))
+
+    base_name_lower = os.path.splitext(os.path.basename(real_path or clean_input))[0].strip().lower()
+    disp_candidates = {"", base_name_lower}
+    size_candidates = (32, 40, 48, 64, 96, 128, 256)
+    for rp in {real_path, clean_input}:
+        if not rp:
+            continue
+        for dn in disp_candidates:
+            for sz in size_candidates:
+                ck = hashlib.md5(
+                    f"{rp}||{dn}|{sz}|v5_native".encode("utf-8", "ignore")
+                ).hexdigest()
+                disk_targets.add(os.path.join(CACHE_DIR, f"{ck}.png"))
+
+    for cache_file in disk_targets:
+        try:
+            if os.path.exists(cache_file):
+                os.remove(cache_file)
+        except Exception:
+            pass
 
 
 def get_app_icon_pixmap(file_path: str, display_name: str = "", target_size: int = 128, custom_icon_path: str = "") -> QPixmap:

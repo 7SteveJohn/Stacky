@@ -1690,6 +1690,43 @@ class SettingsDialog(CenteredDialog):
 
         sys_card.add_divider()
 
+        self.combo_drop_action = QComboBox()
+        self.combo_drop_action.addItem("安全复制（桌面文件保留原处）", "copy")
+        self.combo_drop_action.addItem("物理移入（清空桌面）", "move")
+        drop_act = self.config_manager.get_managed_drop_action()
+        self.combo_drop_action.setCurrentIndex(1 if drop_act == "move" else 0)
+        sys_card.add_row(
+            "拖入桌面文件",
+            "拖入桌面常规文件时的默认行为；桌面快捷方式始终无感移入并覆盖更新",
+            self.combo_drop_action,
+        )
+
+        sys_card.add_divider()
+
+        self.chk_auto_sync_desktop = ToggleSwitch()
+        self.chk_auto_sync_desktop.setChecked(
+            self.config_manager.is_auto_sync_desktop_shortcuts_enabled()
+        )
+        sys_card.add_row(
+            "自动同步桌面更新快捷方式",
+            "已收纳程序更新后在桌面新建同名图标时，自动覆盖更新并清理桌面副本",
+            self.chk_auto_sync_desktop,
+        )
+
+        sys_card.add_divider()
+
+        self.chk_dock_inset = ToggleSwitch()
+        self.chk_dock_inset.setChecked(
+            bool(self.config_manager.get("dock_inset_enabled", True))
+        )
+        sys_card.add_row(
+            "底部悬浮栏安全区",
+            "为任务栏或 Dock 预留避让空间",
+            self.chk_dock_inset,
+        )
+
+        sys_card.add_divider()
+
         self.chk_double_click_hide = ToggleSwitch()
         self.chk_double_click_hide.setChecked(
             self.config_manager.is_double_click_desktop_hide_enabled()
@@ -2048,6 +2085,17 @@ class SettingsDialog(CenteredDialog):
             if hasattr(self, "chk_frequent_first"):
                 self.chk_frequent_first.setChecked(
                     bool(self.config_manager.get("frequent_first", True))
+                )
+            if hasattr(self, "combo_drop_action"):
+                drop_act = self.config_manager.get_managed_drop_action()
+                self.combo_drop_action.setCurrentIndex(1 if drop_act == "move" else 0)
+            if hasattr(self, "chk_auto_sync_desktop"):
+                self.chk_auto_sync_desktop.setChecked(
+                    self.config_manager.is_auto_sync_desktop_shortcuts_enabled()
+                )
+            if hasattr(self, "chk_dock_inset"):
+                self.chk_dock_inset.setChecked(
+                    bool(self.config_manager.get("dock_inset_enabled", True))
                 )
             if hasattr(self, "chk_double_click_hide"):
                 self.chk_double_click_hide.setChecked(
@@ -3088,6 +3136,21 @@ class SettingsDialog(CenteredDialog):
             self.config_manager.set("frequent_first", is_freq_on)
             if is_freq_on and self.window_manager and hasattr(self.window_manager, "_refresh_frequent_first"):
                 self.window_manager._refresh_frequent_first()
+
+        if hasattr(self, "combo_drop_action"):
+            self.config_manager.set_managed_drop_action(
+                self.combo_drop_action.currentData() or "copy"
+            )
+
+        if hasattr(self, "chk_auto_sync_desktop"):
+            sync_on = self.chk_auto_sync_desktop.isChecked()
+            self.config_manager.set_auto_sync_desktop_shortcuts_enabled(sync_on)
+            sse = getattr(self.window_manager, "shared_storage_engine", None) if self.window_manager else None
+            if sse is not None and hasattr(sse, "enable_desktop_shortcut_watch"):
+                sse.enable_desktop_shortcut_watch(sync_on)
+
+        if hasattr(self, "chk_dock_inset"):
+            self.config_manager.set("dock_inset_enabled", self.chk_dock_inset.isChecked())
 
         if hasattr(self, "chk_double_click_hide"):
             is_zen_on = self.chk_double_click_hide.isChecked()

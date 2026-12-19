@@ -229,15 +229,22 @@ def _clean_child_env_context():
                 pass
 
 
-def _shell_open_url_or_file(target: str, args: Optional[str] = None, workdir: Optional[str] = None) -> bool:
+def _shell_open_url_or_file_code(target: str, args: Optional[str] = None, workdir: Optional[str] = None) -> int:
+    """调用 Win32 ShellExecuteW 并返回原始状态码（>32 为成功，5/1223 为访问拒绝或取消）。"""
     if hasattr(ctypes, "windll"):
         try:
             res = ctypes.windll.shell32.ShellExecuteW(None, "open", target, args, workdir, 1)
-            if res > 32:
-                return True
+            return int(res)
         except Exception:
             pass
-    return False
+    return 0
+
+
+def _shell_open_url_or_file(target: str, args: Optional[str] = None, workdir: Optional[str] = None) -> bool:
+    return _shell_open_url_or_file_code(target, args, workdir) > 32
+
+
+_UAC_CANCELLED_SHELL_CODES = (5, 1223)
 
 
 def safe_launch_target(raw_path: str, args: str = "") -> None:
@@ -252,13 +259,17 @@ def safe_launch_target(raw_path: str, args: str = "") -> None:
     with _clean_child_env_context():
         url_target = resolve_url_shortcut(real_p) if real_p else ""
         if url_target:
-            if not _shell_open_url_or_file(url_target):
-                os.startfile(url_target)
+            code = _shell_open_url_or_file_code(url_target)
+            if code > 32 or code in _UAC_CANCELLED_SHELL_CODES:
+                return
+            os.startfile(url_target)
             return
 
         if real_p.startswith(("http://", "https://")) or "://" in real_p:
-            if not _shell_open_url_or_file(real_p):
-                os.startfile(real_p)
+            code = _shell_open_url_or_file_code(real_p)
+            if code > 32 or code in _UAC_CANCELLED_SHELL_CODES:
+                return
+            os.startfile(real_p)
             return
 
         target = real_p if real_p else raw_path.strip('"')
@@ -266,7 +277,11 @@ def safe_launch_target(raw_path: str, args: str = "") -> None:
         if not workdir:
             workdir = None
 
-        if _shell_open_url_or_file(target, clean_args or None, workdir):
+        code = _shell_open_url_or_file_code(target, clean_args or None, workdir)
+        if code > 32:
+            return
+        # 用户在 UAC 对话框点取消时 ShellExecuteW 返回 5/1223，不再回退 os.startfile 触发二次弹窗
+        if code in _UAC_CANCELLED_SHELL_CODES:
             return
 
         if not clean_args and os.path.exists(target) and hasattr(os, "startfile"):
@@ -981,6 +996,13 @@ class AppSlotWidget(QWidget):
 
         event.ignore()
 
+    def _safe_emit_toast(self, msg: str, is_error: bool = False):
+        """安全发送 toast 信号：控件或窗口已被销毁时静默忽略 RuntimeError。"""
+        try:
+            self.status_toast.emit(msg, is_error)
+        except RuntimeError:
+            pass
+
     def launch_app(self):
         path = self.item_data.get("path", "")
         if not path:
@@ -990,9 +1012,15 @@ class AppSlotWidget(QWidget):
         try:
             safe_launch_target(path, args)
             self.item_launched.emit(self.item_data.get("name", ""))
+        except OSError as e:
+            # WinError 1223 (ERROR_CANCELLED): 用户主动取消 UAC 提权，静默忽略
+            if getattr(e, "winerror", None) == 1223 or getattr(e, "errno", None) == 1223:
+                return
+            print("Failed to launch application:", e)
+            self._safe_emit_toast(f"启动失败: {e}", True)
         except Exception as e:
             print("Failed to launch application:", e)
-            self.status_toast.emit(f"启动失败: {e}", True)
+            self._safe_emit_toast(f"启动失败: {e}", True)
 
     def launch_as_admin(self):
         path = self.item_data.get("path", "")
@@ -1001,9 +1029,9 @@ class AppSlotWidget(QWidget):
             return
         app_name = self.item_data.get("name", "应用")
         if run_as_admin(path, args):
-            self.status_toast.emit(f"已以管理员身份启动: {app_name}", False)
+            self._safe_emit_toast(f"已以管理员身份启动: {app_name}", False)
         else:
-            self.status_toast.emit(f"以管理员身份启动失败: {app_name}", True)
+            self._safe_emit_toast(f"以管理员身份启动失败: {app_name}", True)
 
     def _reset_host_press_state(self):
         self.is_pressed = False
@@ -1015,16 +1043,19 @@ class AppSlotWidget(QWidget):
                 win.is_left_pressed = False
 
     def _emit_open_settings(self):
-        self._reset_host_press_state()
-        self.request_open_settings.emit()
-        win = self.window()
-        if (
-            not getattr(self, "_settings_signal_wired", False)
-            and win is not None
-            and win is not self
-            and hasattr(win, "action_open_settings")
-        ):
-            win.action_open_settings(0)
+        try:
+            self._reset_host_press_state()
+            self.request_open_settings.emit()
+            win = self.window()
+            if (
+                not getattr(self, "_settings_signal_wired", False)
+                and win is not None
+                and win is not self
+                and hasattr(win, "action_open_settings")
+            ):
+                win.action_open_settings(0)
+        except RuntimeError:
+            pass
 
     def build_context_menu(self) -> QMenu:
         self._reset_host_press_state()

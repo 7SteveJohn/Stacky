@@ -59,7 +59,11 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+import os
+
 pyz = PYZ(a.pure)
+
+version_file = os.path.join('build', 'version_info.txt')
 
 exe = EXE(
     pyz,
@@ -77,6 +81,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=version_file if os.path.exists(version_file) else None,
     icon=['d:/docker/.cache_icons/app_icon.ico'],
 )
 coll = COLLECT(

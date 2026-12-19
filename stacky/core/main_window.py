@@ -30,7 +30,12 @@ from folder_drawer import ExpandedFolderDrawer
 from shortcut_utils import generate_mydock_shortcut
 import desktop_layer
 from desktop_layer import DesktopWatchdog, pin_to_desktop, WM_NCHITTEST, HTTRANSPARENT, HTCLIENT
-from storage_manager import ManagedStorageEngine, default_managed_storage_root
+from storage_manager import (
+    ManagedStorageEngine,
+    default_managed_storage_root,
+    is_desktop_shortcut,
+    normalize_fs_path,
+)
 from grid_snap import calculate_magnetic_snap, get_all_desktop_card_rects, calculate_magnetic_resize, resolve_card_collision
 import widget_grid
 from stacky.core import layout_scale
@@ -2155,7 +2160,13 @@ class BigFolderWindow(QWidget):
                 if drop_action == "move":
                     self.storage_engine.move_into_storage(file_paths, active_name)
                 else:
-                    for fp in file_paths:
+                    # 桌面上的快捷方式（.lnk/.url）默认物理移入并原位覆盖同名旧项，
+                    # 实现桌面与文件夹的无感切换；普通桌面文件/非桌面程序仍走安全复制/创建引用。
+                    desktop_shortcuts = [fp for fp in file_paths if is_desktop_shortcut(fp)]
+                    other_files = [fp for fp in file_paths if not is_desktop_shortcut(fp)]
+                    if desktop_shortcuts:
+                        self.storage_engine.move_into_storage(desktop_shortcuts, active_name)
+                    for fp in other_files:
                         self.storage_engine.add_or_copy_item_to_storage(fp, active_name)
             finally:
                 BigFolderWindow._storage_message_owner = prev_owner
@@ -2392,7 +2403,16 @@ class BigFolderWindow(QWidget):
         new_entry = dict(item_data)
         new_entry["path"] = final_path
 
-        if target_slot is not None and 0 <= target_slot <= len(items):
+        norm_final = normalize_fs_path(final_path)
+        existing_idx = next(
+            (i for i, it in enumerate(items) if it.get("path") and normalize_fs_path(it["path"]) == norm_final),
+            -1,
+        )
+        if existing_idx >= 0:
+            merged = dict(items[existing_idx])
+            merged["path"] = final_path
+            items[existing_idx] = merged
+        elif target_slot is not None and 0 <= target_slot <= len(items):
             items.insert(target_slot, new_entry)
         else:
             items.append(new_entry)
@@ -2953,6 +2973,31 @@ class BigFolderWindowManager:
         # 首帧渲染完成后修剪一次工作集：PySide6 / WinRT 导入期与启动解包的冷页
         # 交回系统，任务管理器里的常驻内存从 ~260MB 降到 ~30MB，且不影响状态。
         QTimer.singleShot(3000, desktop_layer.trim_process_working_set)
+
+        # 仅在真实桌面环境开启桌面更新快捷方式监听（offscreen 单测不监听真实桌面）
+        if not headless and self.shared_storage_engine is not None:
+            if not getattr(self, "_shared_msg_connected", False):
+                self.shared_storage_engine.operation_message.connect(self._on_shared_storage_message)
+                self._shared_msg_connected = True
+            self.shared_storage_engine.enable_desktop_shortcut_watch(
+                self.config_manager.is_auto_sync_desktop_shortcuts_enabled()
+            )
+
+    def _on_shared_storage_message(self, message: str, is_error: bool = False):
+        """兜底显示共享存储引擎提示：若已有卡片窗口作为主接收者处理，则不重复弹窗。"""
+        owner = BigFolderWindow._storage_message_owner
+        if owner is not None and owner in self.windows.values():
+            return
+        if any(
+            getattr(w, "is_primary", False)
+            and getattr(w, "storage_engine", None) is self.shared_storage_engine
+            for w in self.windows.values()
+        ):
+            return
+        for win in self.windows.values():
+            if win.isVisible() and hasattr(win, "toast"):
+                win.toast.show_message(message, is_error)
+                return
 
     def _layout_rects(self):
         """config 里所有桌面元素的包围盒素材，仅用于首次推断布局画布。"""
@@ -4318,7 +4363,7 @@ class BigFolderWindowManager:
                           ("media", "media_window"), ("everything", "everything_window")):
             win = getattr(self, attr, None)
             if win is not None:
-                win.move(self._widget_screen_pos(getattr(cm, f"get_{key}_config")(), 0, 0))
+                win.move(*self._widget_screen_pos(getattr(cm, f"get_{key}_config")(), 0, 0))
 
     def snap_widget_to_grid(self, win, w_type: str) -> bool:
         """单个组件（改尺寸后用）重新落到网格线上的空位。"""

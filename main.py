@@ -357,10 +357,19 @@ def main():
                 _terminate_hung_peer_instances()
             mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
 
+    # 绑定显式 AppUserModelID，确保任务栏、托盘与任务管理器身份归属 Stacky 灵叠
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Stacky.DesktopLauncher")
+        except Exception:
+            pass
+
     # Prevent any child winId() call from promoting sibling widgets (e.g. BigFolderCard) to native WS_CHILD HWNDs
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
+    app.setApplicationName("Stacky")
+    app.setApplicationDisplayName("Stacky 灵叠")
     app.setQuitOnLastWindowClosed(False)
     apply_global_style(app)
 

@@ -9,6 +9,8 @@ and Desktop One-Click Tidy wizard.
 import os
 import sys
 import shutil
+import stat
+import time
 import re
 import ctypes
 from ctypes import wintypes
@@ -133,6 +135,27 @@ def get_public_desktop_dir() -> str:
     if os.path.exists(p):
         return p
     return ""
+
+
+def is_desktop_shortcut(path: str) -> bool:
+    """Returns True if path is a .lnk or .url shortcut located directly on User or Public Desktop."""
+    if not path:
+        return False
+    _, ext = os.path.splitext(path)
+    if ext.lower() not in (".lnk", ".url"):
+        return False
+    try:
+        parent_norm = normalize_fs_path(os.path.dirname(os.path.abspath(path)))
+        desktop_norms = set()
+        user_desk = get_desktop_dir()
+        if user_desk:
+            desktop_norms.add(normalize_fs_path(user_desk))
+        pub_desk = get_public_desktop_dir()
+        if pub_desk:
+            desktop_norms.add(normalize_fs_path(pub_desk))
+        return parent_norm in desktop_norms
+    except Exception:
+        return False
 
 
 def notify_shell_change(path: Optional[str] = None):
@@ -303,6 +326,58 @@ def clean_shortcut_name(base_name: str) -> str:
     name = re.sub(r"\s*\(\d+\)$", "", name)
     name = re.sub(r"\s*-\s*(快捷方式|shortcut)$", "", name, flags=re.IGNORECASE)
     return name.strip().lower() + ext.lower()
+
+
+def _atomic_copy_shortcut(src: str, dst: str, retries: int = 3, delay: float = 0.15) -> None:
+    """原子覆写快捷方式：剥离只读位并复制到同目录临时文件后 os.replace，遇瞬态锁短重试。"""
+    src_abs = os.path.abspath(src)
+    dst_abs = os.path.abspath(dst)
+    if os.path.normcase(src_abs) == os.path.normcase(dst_abs):
+        return
+    dst_dir = os.path.dirname(dst_abs)
+    if dst_dir:
+        os.makedirs(dst_dir, exist_ok=True)
+
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        tmp_path = f"{dst_abs}.{os.getpid()}.{time.time_ns()}.tmp"
+        try:
+            if os.path.exists(dst_abs):
+                try:
+                    os.chmod(dst_abs, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+            shutil.copyfile(src_abs, tmp_path)
+            try:
+                os.chmod(tmp_path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            os.replace(tmp_path, dst_abs)
+            return
+        except (PermissionError, OSError):
+            if os.path.exists(tmp_path):
+                try:
+                    os.chmod(tmp_path, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay)
+
+
+def _invalidate_shortcut_icon_cache(path: str) -> None:
+    """快捷方式覆写后尽力刷新对应的内存与磁盘图标缓存。"""
+    if not path:
+        return
+    try:
+        from icon_utils import invalidate_icon_cache_for_path
+        invalidate_icon_cache_for_path(path)
+    except Exception:
+        pass
 
 
 _ASCII_SHORT_KW = re.compile(r"^[a-z0-9]{1,3}$")
@@ -503,6 +578,17 @@ class ManagedStorageEngine(QObject):
         self._pending_sync_folders: set = set()
         self._pending_root_changed: bool = False
 
+        # 桌面快捷方式更新监听（默认关闭，仅由主管理器显式开启，避免测试或多卡竞态）
+        self.desktop_watcher = QFileSystemWatcher(self)
+        self.desktop_watcher.directoryChanged.connect(self._on_desktop_directory_changed)
+        self._desktop_sync_timer = QTimer(self)
+        self._desktop_sync_timer.setSingleShot(True)
+        self._desktop_sync_timer.setInterval(1000)
+        self._desktop_sync_timer.timeout.connect(self.sync_desktop_updated_shortcuts)
+        self._desktop_watch_enabled: bool = False
+        self._recently_moved_out: set = set()
+        self._notified_unremovable: set = set()
+
         # Auto-import Stacky storage folders if present and initialize watchers
         self.import_existing_storage_folders()
         self.refresh_watched_directories()
@@ -510,10 +596,40 @@ class ManagedStorageEngine(QObject):
     def stop(self):
         """Stops the debounce timer and unhooks all watched directories."""
         self.debounce_timer.stop()
+        self._desktop_sync_timer.stop()
+        self._desktop_watch_enabled = False
         self._pending_sync_folders.clear()
         self._pending_root_changed = False
         for d in list(self.fs_watcher.directories()):
             self._unwatch_directory(d)
+        for d in list(self.desktop_watcher.directories()):
+            try:
+                self.desktop_watcher.removePath(d)
+            except Exception:
+                pass
+
+    def enable_desktop_shortcut_watch(self, enabled: bool):
+        """开启或关闭用户桌面与公共桌面的快捷方式更新自动归位监听。"""
+        want = bool(enabled)
+        self._desktop_watch_enabled = want
+        for d in list(self.desktop_watcher.directories()):
+            try:
+                self.desktop_watcher.removePath(d)
+            except Exception:
+                pass
+        if not want:
+            self._desktop_sync_timer.stop()
+            return
+        for d in (get_desktop_dir(), get_public_desktop_dir()):
+            if d and os.path.isdir(d):
+                try:
+                    self.desktop_watcher.addPath(d)
+                except Exception:
+                    pass
+
+    def _on_desktop_directory_changed(self, _path: str):
+        if self._desktop_watch_enabled:
+            self._desktop_sync_timer.start()
 
     def get_root_path(self) -> str:
         return self.root_path
@@ -1017,12 +1133,37 @@ class ManagedStorageEngine(QObject):
         for folder_name in folders_to_sync:
             self.sync_folder_from_storage(folder_name, force=True)
 
+    @staticmethod
+    def _find_matching_shortcut(target_dir: str, base_name: str, src_target: str = "") -> Optional[str]:
+        """
+        Finds an existing .lnk/.url shortcut in target_dir matching either:
+        - the cleaned shortcut name (ignoring ' (1)' / ' - 快捷方式' suffixes), or
+        - the resolved shortcut target path + arguments.
+        """
+        if not target_dir or not os.path.isdir(target_dir):
+            return None
+        src_clean_name = clean_shortcut_name(base_name)
+        try:
+            entries = os.listdir(target_dir)
+        except Exception:
+            return None
+        for existing_file in entries:
+            _, ex_ext = os.path.splitext(existing_file)
+            if ex_ext.lower() not in (".lnk", ".url"):
+                continue
+            existing_path = os.path.join(target_dir, existing_file)
+            if clean_shortcut_name(existing_file) == src_clean_name:
+                return existing_path
+            if src_target and resolve_shortcut_target(existing_path) == src_target:
+                return existing_path
+        return None
+
     def add_or_copy_item_to_storage(self, file_path: str, target_folder_name: str) -> Optional[str]:
         """
         Adds a file or application to managed storage category:
         - If file is already inside target_dir, returns it directly.
-        - If file is a .lnk or .url, copies it into target_dir.
-        - If file is an executable or document, creates a .lnk shortcut in target_dir.
+        - If file is a .lnk or .url, updates an existing matching shortcut in-place or copies it into target_dir.
+        - If file is an executable or document, updates or creates a .lnk shortcut in target_dir without '(1)' duplicates.
         """
         if not file_path or not os.path.exists(file_path):
             return None
@@ -1042,19 +1183,31 @@ class ManagedStorageEngine(QObject):
         ext_lower = ext.lower()
 
         try:
+            updated_existing = False
             if ext_lower in [".lnk", ".url"]:
-                dest = os.path.join(target_dir, base_name)
-                counter = 1
-                while os.path.exists(dest):
-                    dest = os.path.join(target_dir, f"{name_no_ext} ({counter}){ext}")
-                    counter += 1
-                shutil.copy2(file_path, dest)
+                src_target = resolve_shortcut_target(file_path)
+                existing_path = self._find_matching_shortcut(target_dir, base_name, src_target)
+                if existing_path:
+                    _atomic_copy_shortcut(file_path, existing_path)
+                    _invalidate_shortcut_icon_cache(existing_path)
+                    dest = existing_path
+                    updated_existing = True
+                else:
+                    dest = os.path.join(target_dir, base_name)
+                    _atomic_copy_shortcut(file_path, dest)
+                    _invalidate_shortcut_icon_cache(dest)
             else:
-                dest = os.path.join(target_dir, f"{name_no_ext}.lnk")
-                counter = 1
-                while os.path.exists(dest):
-                    dest = os.path.join(target_dir, f"{name_no_ext} ({counter}).lnk")
-                    counter += 1
+                target_norm = os.path.normpath(file_path).lower()
+                existing_path = self._find_matching_shortcut(target_dir, f"{name_no_ext}.lnk", target_norm)
+                if existing_path and existing_path.lower().endswith(".lnk"):
+                    dest = existing_path
+                    updated_existing = True
+                else:
+                    dest = os.path.join(target_dir, f"{name_no_ext}.lnk")
+                    counter = 1
+                    while os.path.exists(dest):
+                        dest = os.path.join(target_dir, f"{name_no_ext} ({counter}).lnk")
+                        counter += 1
                 success = create_shortcut_file(target_path=file_path, output_lnk_path=dest)
                 if not success:
                     dest = os.path.join(target_dir, base_name)
@@ -1062,6 +1215,8 @@ class ManagedStorageEngine(QObject):
 
             self.sync_folder_from_storage(target_folder_name, force=True)
             notify_shell_change(target_dir)
+            if updated_existing:
+                self.operation_message.emit(f"已更新【{name_no_ext}】", False)
             return dest
         except Exception as e:
             self.operation_message.emit(f"添加项目到托管目录失败: {e}", True)
@@ -1071,11 +1226,14 @@ class ManagedStorageEngine(QObject):
         """
         Physically moves files/folders from Desktop or external Explorer into
         the target managed storage directory.
-        Includes intelligent shortcut deduplication to prevent 'xxx (1).lnk' duplicates.
+        For shortcuts (.lnk/.url), updates any existing equivalent shortcut in-place
+        and removes the source copy so Desktop <-> Folder switching never creates '(1)' duplicates.
         """
         target_dir = self.ensure_folder_storage_dir(target_folder_name)
         target_abs = os.path.abspath(target_dir)
-        moved_files = []
+        moved_files: List[str] = []
+        updated_files: List[str] = []
+        unremoved_sources: List[str] = []
 
         for src in source_paths:
             if not os.path.exists(src):
@@ -1094,27 +1252,26 @@ class ManagedStorageEngine(QObject):
             name_part, ext_part = os.path.splitext(base_name)
             is_shortcut = ext_part.lower() in [".lnk", ".url"]
 
-            # Shortcut duplicate avoidance: check if an equivalent shortcut is already in target_dir
+            # Shortcut duplicate avoidance: update existing equivalent shortcut in-place & clean up source
             if is_shortcut:
                 src_target = resolve_shortcut_target(src_abs)
-                src_clean_name = clean_shortcut_name(base_name)
-
-                already_exists = False
-                for existing_file in os.listdir(target_dir):
-                    existing_path = os.path.join(target_dir, existing_file)
-                    if clean_shortcut_name(existing_file) == src_clean_name:
-                        already_exists = True
-                        break
-                    if src_target and resolve_shortcut_target(existing_path) == src_target:
-                        already_exists = True
-                        break
-
-                if already_exists:
-                    # Redundant shortcut already exists in destination! Delete redundant desktop copy and skip
+                existing_path = self._find_matching_shortcut(target_dir, base_name, src_target)
+                if existing_path:
                     try:
-                        os.remove(src_abs)
-                    except Exception:
-                        pass
+                        _atomic_copy_shortcut(src_abs, existing_path)
+                        _invalidate_shortcut_icon_cache(existing_path)
+                        self._recently_moved_out.discard(normalize_fs_path(src_abs))
+                        self._recently_moved_out.discard(clean_shortcut_name(base_name))
+                        updated_files.append(existing_path)
+                        self.file_moved.emit(src_abs, existing_path)
+                        try:
+                            os.remove(src_abs)
+                        except PermissionError:
+                            unremoved_sources.append(name_part)
+                        except Exception:
+                            unremoved_sources.append(name_part)
+                    except Exception as e:
+                        self.operation_message.emit(f"更新快捷方式失败 ({base_name}): {e}", True)
                     continue
 
             dest = os.path.join(target_dir, base_name)
@@ -1122,7 +1279,19 @@ class ManagedStorageEngine(QObject):
             # Handle destination name collision
             if os.path.exists(dest):
                 if is_shortcut:
-                    # Destination file exists and is a shortcut, skip rather than create (1).lnk
+                    try:
+                        _atomic_copy_shortcut(src_abs, dest)
+                        _invalidate_shortcut_icon_cache(dest)
+                        self._recently_moved_out.discard(normalize_fs_path(src_abs))
+                        self._recently_moved_out.discard(clean_shortcut_name(base_name))
+                        updated_files.append(dest)
+                        self.file_moved.emit(src_abs, dest)
+                        try:
+                            os.remove(src_abs)
+                        except Exception:
+                            unremoved_sources.append(name_part)
+                    except Exception as e:
+                        self.operation_message.emit(f"更新快捷方式失败 ({base_name}): {e}", True)
                     continue
                 counter = 1
                 while os.path.exists(dest):
@@ -1131,18 +1300,60 @@ class ManagedStorageEngine(QObject):
 
             try:
                 shutil.move(src_abs, dest)
+                if is_shortcut:
+                    _invalidate_shortcut_icon_cache(dest)
+                    self._recently_moved_out.discard(normalize_fs_path(src_abs))
+                    self._recently_moved_out.discard(clean_shortcut_name(base_name))
                 moved_files.append(dest)
                 self.file_moved.emit(src_abs, dest)
+            except PermissionError:
+                # 公共桌面等高权限目录的快捷方式可能无法直接删除源文件：先复制到文件夹，再提示用户
+                if is_shortcut:
+                    try:
+                        _atomic_copy_shortcut(src_abs, dest)
+                        _invalidate_shortcut_icon_cache(dest)
+                        self._recently_moved_out.discard(normalize_fs_path(src_abs))
+                        self._recently_moved_out.discard(clean_shortcut_name(base_name))
+                        moved_files.append(dest)
+                        self.file_moved.emit(src_abs, dest)
+                        unremoved_sources.append(name_part)
+                    except Exception as e:
+                        self.operation_message.emit(f"移动文件失败 ({base_name}): {e}", True)
+                else:
+                    self.operation_message.emit(f"移动文件失败 ({base_name}): 权限不足", True)
             except Exception as e:
                 self.operation_message.emit(f"移动文件失败 ({base_name}): {e}", True)
 
-        if moved_files:
+        if moved_files or updated_files:
             self.set_folder_storage_mapped(target_folder_name, True)
             self.sync_folder_from_storage(target_folder_name, force=True)
             desktop_dir = get_desktop_dir()
-            notify_shell_change(desktop_dir)
+            if desktop_dir:
+                notify_shell_change(desktop_dir)
+            pub_desktop_dir = get_public_desktop_dir()
+            if pub_desktop_dir and pub_desktop_dir != desktop_dir:
+                notify_shell_change(pub_desktop_dir)
             notify_shell_change(target_dir)
-            self.operation_message.emit(f"已物理收纳 {len(moved_files)} 个项目入【{target_folder_name}】", False)
+            if unremoved_sources:
+                names_str = "、".join(unremoved_sources[:2])
+                self.operation_message.emit(
+                    f"已收纳至【{target_folder_name}】，但公共桌面原快捷方式（{names_str}）需管理员权限删除",
+                    False,
+                )
+            elif updated_files and not moved_files:
+                if len(updated_files) == 1:
+                    u_name = os.path.splitext(os.path.basename(updated_files[0]))[0]
+                    self.operation_message.emit(f"已更新【{u_name}】并收纳进【{target_folder_name}】", False)
+                else:
+                    self.operation_message.emit(
+                        f"已更新 {len(updated_files)} 个快捷方式并收纳进【{target_folder_name}】",
+                        False,
+                    )
+            else:
+                self.operation_message.emit(
+                    f"已物理收纳 {len(moved_files) + len(updated_files)} 个项目入【{target_folder_name}】",
+                    False,
+                )
 
         return moved_files
 
@@ -1169,11 +1380,15 @@ class ManagedStorageEngine(QObject):
             try:
                 from shortcut_utils import create_shortcut_file, refresh_windows_icon_cache
                 raw_name = os.path.splitext(base_name)[0] if base_name.lower().endswith((".exe", ".lnk", ".url", ".bat", ".cmd")) else base_name
-                dest_lnk = os.path.join(desktop_dir, f"{raw_name}.lnk")
-                counter = 1
-                while os.path.exists(dest_lnk):
-                    dest_lnk = os.path.join(desktop_dir, f"{raw_name} ({counter}).lnk")
-                    counter += 1
+                existing_lnk = self._find_matching_shortcut(desktop_dir, f"{raw_name}.lnk", os.path.normpath(src_abs).lower())
+                if existing_lnk and existing_lnk.lower().endswith(".lnk"):
+                    dest_lnk = existing_lnk
+                else:
+                    dest_lnk = os.path.join(desktop_dir, f"{raw_name}.lnk")
+                    counter = 1
+                    while os.path.exists(dest_lnk):
+                        dest_lnk = os.path.join(desktop_dir, f"{raw_name} ({counter}).lnk")
+                        counter += 1
 
                 icon_loc = f"{src_abs},0" if os.path.exists(src_abs) else ""
                 created = create_shortcut_file(
@@ -1183,6 +1398,8 @@ class ManagedStorageEngine(QObject):
                     description=f"{raw_name} 快捷方式"
                 )
                 if created and os.path.exists(dest_lnk):
+                    self._recently_moved_out.add(normalize_fs_path(dest_lnk))
+                    self._recently_moved_out.add(clean_shortcut_name(os.path.basename(dest_lnk)))
                     notify_shell_change(desktop_dir)
                     refresh_windows_icon_cache()
                     self.operation_message.emit(f"已将【{raw_name}】安全移出至桌面", False)
@@ -1199,17 +1416,32 @@ class ManagedStorageEngine(QObject):
             self.operation_message.emit(f"系统保护文件禁止移动: {os.path.basename(item_path)}", True)
             return None
 
+        name_part, ext_part = os.path.splitext(base_name)
+        is_shortcut = ext_part.lower() in (".lnk", ".url")
         dest = os.path.join(desktop_dir, base_name)
+        overwrite_existing_shortcut = False
 
-        if os.path.exists(dest):
-            name_part, ext_part = os.path.splitext(base_name)
+        if is_shortcut:
+            existing_desk = self._find_matching_shortcut(desktop_dir, base_name, resolve_shortcut_target(item_path))
+            if existing_desk:
+                dest = existing_desk
+                overwrite_existing_shortcut = True
+        elif os.path.exists(dest):
             counter = 1
             while os.path.exists(dest):
                 dest = os.path.join(desktop_dir, f"{name_part} ({counter}){ext_part}")
                 counter += 1
 
         try:
-            shutil.move(item_path, dest)
+            if overwrite_existing_shortcut:
+                _atomic_copy_shortcut(item_path, dest)
+                os.remove(item_path)
+            else:
+                shutil.move(item_path, dest)
+            if is_shortcut:
+                _invalidate_shortcut_icon_cache(dest)
+                self._recently_moved_out.add(normalize_fs_path(dest))
+                self._recently_moved_out.add(clean_shortcut_name(os.path.basename(dest)))
             self.file_moved.emit(item_path, dest)
             parent_folder_name = os.path.basename(os.path.dirname(item_path))
             self.sync_folder_from_storage(parent_folder_name, force=True)
@@ -1248,16 +1480,30 @@ class ManagedStorageEngine(QObject):
             return item_path
 
         base_name = os.path.basename(item_path)
+        name_part, ext_part = os.path.splitext(base_name)
+        is_shortcut = ext_part.lower() in (".lnk", ".url")
         dest = os.path.join(target_dir, base_name)
-        if os.path.exists(dest) and os.path.abspath(dest) != os.path.abspath(item_path):
-            name_part, ext_part = os.path.splitext(base_name)
+        overwrite_existing_shortcut = False
+
+        if is_shortcut:
+            existing_target = self._find_matching_shortcut(target_dir, base_name, resolve_shortcut_target(item_path))
+            if existing_target and normalize_fs_path(existing_target) != normalize_fs_path(item_path):
+                dest = existing_target
+                overwrite_existing_shortcut = True
+        elif os.path.exists(dest) and os.path.abspath(dest) != os.path.abspath(item_path):
             counter = 1
             while os.path.exists(dest):
                 dest = os.path.join(target_dir, f"{name_part} ({counter}){ext_part}")
                 counter += 1
 
         try:
-            shutil.move(item_path, dest)
+            if overwrite_existing_shortcut:
+                _atomic_copy_shortcut(item_path, dest)
+                os.remove(item_path)
+            else:
+                shutil.move(item_path, dest)
+            if is_shortcut:
+                _invalidate_shortcut_icon_cache(dest)
             self.file_moved.emit(item_path, dest)
             self.sync_folder_from_storage(src_folder, force=True)
             self.sync_folder_from_storage(target_folder, force=True)
@@ -1561,12 +1807,18 @@ class ManagedStorageEngine(QObject):
         for cat_dir_name in os.listdir(root_dir):
             c_p = os.path.join(root_dir, cat_dir_name)
             if os.path.isdir(c_p):
-                for self_lnk_name in ("Stacky 灵叠.lnk", "仿手机大文件夹.lnk", "仿手机大文件夹启动台.lnk", "DeskBox Files.lnk"):
+                for self_lnk_name in (
+                    "Stacky 灵叠.lnk",
+                    "Stacky 灵叠启动台.lnk",
+                    "仿手机大文件夹.lnk",
+                    "仿手机大文件夹启动台.lnk",
+                    "DeskBox Files.lnk",
+                ):
                     swept_lnk = os.path.join(c_p, self_lnk_name)
                     if os.path.exists(swept_lnk):
                         try:
-                            if self_lnk_name == "Stacky 灵叠.lnk" and desk_dir and os.path.exists(desk_dir):
-                                desktop_p = os.path.join(desk_dir, "Stacky 灵叠.lnk")
+                            if self_lnk_name in ("Stacky 灵叠.lnk", "Stacky 灵叠启动台.lnk") and desk_dir and os.path.exists(desk_dir):
+                                desktop_p = os.path.join(desk_dir, self_lnk_name)
                                 if not os.path.exists(desktop_p):
                                     shutil.move(swept_lnk, desktop_p)
                                     continue
@@ -1616,6 +1868,140 @@ class ManagedStorageEngine(QObject):
             "redistributed_count": redistributed_count,
             "populated_categories": list(populated_cats)
         }
+
+    def sync_desktop_updated_shortcuts(self) -> List[str]:
+        """扫描用户桌面与公共桌面，将已收纳程序更新后新建的等价快捷方式原位覆盖并清理桌面副本。"""
+        if (
+            not self.config_manager.is_auto_sync_desktop_shortcuts_enabled()
+            or not self.config_manager.is_managed_storage_enabled()
+        ):
+            return []
+
+        # 1. 为已有托管目录建立索引（仅覆盖已在灵叠文件夹内存在的快捷方式，不收纳全新软件）
+        by_clean_name: Dict[str, Tuple[str, str]] = {}
+        by_target: Dict[str, Tuple[str, str]] = {}
+        for folder in self.config_manager.get_folders():
+            f_name = folder.get("name", "")
+            if not f_name:
+                continue
+            f_dir = self.get_folder_storage_path(f_name)
+            if not os.path.isdir(f_dir):
+                continue
+            if not folder.get("storage_mapped") and not os.listdir(f_dir):
+                continue
+            try:
+                entries = os.listdir(f_dir)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.lower() in _SELF_AND_CONTAINER_EXCLUDES:
+                    continue
+                if not entry.lower().endswith((".lnk", ".url")):
+                    continue
+                full_p = os.path.join(f_dir, entry)
+                if not os.path.isfile(full_p):
+                    continue
+                c_name = clean_shortcut_name(entry)
+                by_clean_name.setdefault(c_name, (f_name, full_p))
+                t = resolve_shortcut_target(full_p)
+                if t:
+                    by_target.setdefault(t, (f_name, full_p))
+
+        if not by_clean_name and not by_target:
+            return []
+
+        # 2. 遍历桌面目录，匹配更新项并覆写归位
+        desktop_dirs: List[str] = []
+        seen_desk = set()
+        for d in (get_desktop_dir(), get_public_desktop_dir()):
+            if not d or not os.path.isdir(d):
+                continue
+            nd = normalize_fs_path(d)
+            if nd not in seen_desk:
+                seen_desk.add(nd)
+                desktop_dirs.append(d)
+
+        synced_paths: List[str] = []
+        affected_folders = set()
+
+        for d_dir in desktop_dirs:
+            try:
+                desk_entries = os.listdir(d_dir)
+            except OSError:
+                continue
+            for entry in desk_entries:
+                if entry.lower() in _SELF_AND_CONTAINER_EXCLUDES:
+                    continue
+                if not entry.lower().endswith((".lnk", ".url")):
+                    continue
+                src_abs = os.path.abspath(os.path.join(d_dir, entry))
+                if not os.path.isfile(src_abs):
+                    continue
+
+                src_norm = normalize_fs_path(src_abs)
+                c_name = clean_shortcut_name(entry)
+                if src_norm in self._recently_moved_out or c_name in self._recently_moved_out:
+                    continue
+
+                # 校验文件大小 > 0 且可读，避免安装器尚在写入半成品快捷方式
+                try:
+                    if os.path.getsize(src_abs) <= 0:
+                        continue
+                    with open(src_abs, "rb") as fh:
+                        if not fh.read(16):
+                            continue
+                except OSError:
+                    continue
+
+                matched = by_clean_name.get(c_name)
+                if matched is None:
+                    src_target = resolve_shortcut_target(src_abs)
+                    if src_target:
+                        matched = by_target.get(src_target)
+                if matched is None:
+                    continue
+
+                target_folder_name, existing_path = matched
+                name_part = os.path.splitext(entry)[0]
+                if src_norm in self._notified_unremovable:
+                    try:
+                        with open(src_abs, "rb") as f_src, open(existing_path, "rb") as f_dst:
+                            if f_src.read() == f_dst.read():
+                                continue
+                    except OSError:
+                        pass
+                try:
+                    _atomic_copy_shortcut(src_abs, existing_path)
+                    _invalidate_shortcut_icon_cache(existing_path)
+                    synced_paths.append(existing_path)
+                    affected_folders.add(target_folder_name)
+                    self.file_moved.emit(src_abs, existing_path)
+                    try:
+                        os.remove(src_abs)
+                        self._notified_unremovable.discard(src_norm)
+                        self.operation_message.emit(
+                            f"已自动同步更新【{name_part}】至【{target_folder_name}】", False
+                        )
+                    except PermissionError:
+                        if src_norm not in self._notified_unremovable:
+                            self._notified_unremovable.add(src_norm)
+                            self.operation_message.emit(
+                                f"已自动同步更新【{name_part}】至【{target_folder_name}】，但原桌面快捷方式需管理员权限删除",
+                                False,
+                            )
+                    except OSError:
+                        pass
+                except Exception as e:
+                    print(f"Auto sync shortcut failed ({entry}):", e)
+
+        if affected_folders:
+            for fn in affected_folders:
+                self.sync_folder_from_storage(fn, force=True)
+                notify_shell_change(self.get_folder_storage_path(fn))
+            for d_dir in desktop_dirs:
+                notify_shell_change(d_dir)
+
+        return synced_paths
 
 
 sys.modules.setdefault("storage_manager", sys.modules[__name__])

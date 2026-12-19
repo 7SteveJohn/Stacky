@@ -94,6 +94,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "managed_storage_root": "",           # 物理根目录 (默认独立 Stacky 目录 %USERPROFILE%\\Stacky)
     "managed_drop_action": "copy",        # 默认只复制/引用，绝不擅自把桌面文件搬走；"move" 需用户显式选择
     "managed_drop_action_ack": False,     # 用户手动在 config 里选回 move 时置 true，避免被迁移覆盖
+    "auto_sync_desktop_shortcuts": True,  # 已收纳程序在桌面生成更新快捷方式时自动覆写归位并清理桌面副本
     "layout_auto_optimize": False,        # 默认关闭，不在启动时自动移动卡片；仅由用户手动点击「对齐桌面布局」触发
     "layout_auto_optimize_migrated": True,# 一次性迁移标记：老版本升级后自动关闭开机强排，保护用户手工摆好的布局
     "frequent_first": True,               # 按近期使用强度把常用程序排到分类前面
@@ -117,7 +118,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "everything_enabled": True,           # 是否启用 Everything 毫秒级全盘无感文件检索
     "app_display_mode": "classic",        # "classic" (图标 + 名称) / "large_icon" (仅图标)；仅这两种有实现
     "show_admin_badge": True,             # 是否显示管理员提权角标
-    "show_running_badge": True,           # 是否显示运行中进程呼吸指示灯
+    "show_running_badge": True,           # [已废弃] 保留向后兼容读取，无真实进程轮询实现
     "post_launch_action": "close_drawer", # "close_drawer" (启动应用后收起抽屉), "keep_open" (保持展开)
     "weather_widget": {
         "enabled": True,
@@ -655,6 +656,23 @@ class ConfigManager:
 
     def get_managed_drop_action(self) -> str:
         return self.data.get("managed_drop_action", "copy")
+
+    def set_managed_drop_action(self, action: str, auto_save: bool = True):
+        """设置桌面拖入文件的默认行为（copy / move）；选择 move 时同步置 ack 防止下次 load 回退。"""
+        normalized = "move" if str(action).strip().lower() == "move" else "copy"
+        self.data["managed_drop_action"] = normalized
+        if normalized == "move":
+            self.data["managed_drop_action_ack"] = True
+        if auto_save:
+            self.save()
+
+    def is_auto_sync_desktop_shortcuts_enabled(self) -> bool:
+        return bool(self.data.get("auto_sync_desktop_shortcuts", True))
+
+    def set_auto_sync_desktop_shortcuts_enabled(self, enabled: bool, auto_save: bool = True):
+        self.data["auto_sync_desktop_shortcuts"] = bool(enabled)
+        if auto_save:
+            self.save()
 
     # --- Weather Widget Configuration ---
 
