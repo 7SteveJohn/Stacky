@@ -25,7 +25,7 @@ from icon_utils import (
     create_squircle_path, prewarm_icons_batch, parse_dropped_mime_data,
     is_drop_acceptable, extract_site_name_from_url, is_internal_item_drag,
     mark_cross_folder_drop, consume_cross_folder_drop, STACKY_ITEM_MIME,
-    open_dropped_with_program, is_open_drop_target
+    open_dropped_with_program, is_open_drop_target, can_open_dropped_with_program
 )
 from search_utils import (
     search_items, safe_calculate_math, parse_web_quick_link,
@@ -515,6 +515,8 @@ class MobileExpandedItemWidget(QWidget):
 
         if hasattr(overlay, "_internal_drawer_drag_handled"):
             overlay._internal_drawer_drag_handled = False
+        if hasattr(overlay, "_stop_drag_autoscroll"):
+            overlay._stop_drag_autoscroll()
 
         action = drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
 
@@ -524,6 +526,8 @@ class MobileExpandedItemWidget(QWidget):
         )
         if hasattr(overlay, "_internal_drawer_drag_handled"):
             overlay._internal_drawer_drag_handled = False
+        if hasattr(overlay, "_stop_drag_autoscroll"):
+            overlay._stop_drag_autoscroll()
 
         if not was_internal:
             if action == Qt.DropAction.IgnoreAction and _is_drag_cancelled_by_user():
@@ -1778,6 +1782,7 @@ class HeroExpandedFolderOverlay(QWidget):
     folder_renamed = Signal(str)
     item_changed = Signal(int, dict)
     item_removed = Signal(int)
+    item_moved = Signal(int, int)
     request_move_to_desktop = Signal(str)
     request_recycle = Signal(str)
     files_dropped = Signal(list, int)
@@ -1842,6 +1847,10 @@ class HeroExpandedFolderOverlay(QWidget):
 
         self._target_screen_obj = QApplication.screenAt(self.screen_geo.center())
         self.setGeometry(self.screen_geo)
+        self._drag_autoscroll_speed = 0
+        self._drag_autoscroll_timer = QTimer(self)
+        self._drag_autoscroll_timer.setInterval(16)
+        self._drag_autoscroll_timer.timeout.connect(self._tick_drag_autoscroll)
 
         # Coordinate transformation relative to overlay screen viewport
         if start_geo is None:
@@ -2396,11 +2405,11 @@ class HeroExpandedFolderOverlay(QWidget):
         return super().nativeEvent(eventType, message)
 
     def _widget_at(self, global_pos):
-        """返回光标下的抽屉图标控件，找不到返回 None。"""
+        """返回光标下的可见抽屉图标控件，找不到返回 None。"""
         try:
             pos = self.grid_container.mapFromGlobal(global_pos)
             for w in self.item_widgets:
-                if isinstance(w, MobileExpandedItemWidget) and w.geometry().contains(pos):
+                if isinstance(w, MobileExpandedItemWidget) and w.isVisible() and w.geometry().contains(pos):
                     return w
         except Exception:
             pass
@@ -2452,7 +2461,34 @@ class HeroExpandedFolderOverlay(QWidget):
 
             sheet = getattr(self, "sheet", None)
             if sheet and sheet.geometry().contains(self.mapFromGlobal(global_pos)):
-                # 拖回抽屉内部：不重复收纳
+                # 同文件夹内手动拖拽重排：把源图标移动到目标图标位置（优先按 path 反查真实索引，兼容筛选/子分组）
+                if src_folder == self.folder_name and target_widget is not None:
+                    src_item = payload.get("item_data") or {}
+                    src_path = src_item.get("path", "")
+                    dst_item = getattr(target_widget, "item_data", None) or {}
+                    dst_path = dst_item.get("path", "")
+                    real_src_idx = -1
+                    real_dst_idx = -1
+                    if src_path and dst_path:
+                        for i, it in enumerate(self.items):
+                            p = (it or {}).get("path", "")
+                            if real_src_idx == -1 and p == src_path:
+                                real_src_idx = i
+                            if real_dst_idx == -1 and p == dst_path:
+                                real_dst_idx = i
+                    if real_src_idx == -1:
+                        real_src_idx = int(payload.get("source_index", -1))
+                    if real_dst_idx == -1:
+                        real_dst_idx = int(getattr(target_widget, "grid_index", -1))
+                    if (
+                        0 <= real_src_idx < len(self.items)
+                        and 0 <= real_dst_idx < len(self.items)
+                        and real_src_idx != real_dst_idx
+                    ):
+                        mark_cross_folder_drop(token)
+                        self.item_moved.emit(real_src_idx, real_dst_idx)
+                        return True
+                # 拖回抽屉内部空白处或自己身上：不重复收纳
                 mark_cross_folder_drop(token)
                 return True
 
@@ -2477,28 +2513,86 @@ class HeroExpandedFolderOverlay(QWidget):
 
         return True
 
+    def _update_drag_autoscroll(self, global_pos):
+        """拖拽图标靠近抽屉滚动区上下边缘时自动平滑滚动，方便跨屏拖拽排序。"""
+        scroll = getattr(self, "scroll", None)
+        sheet = getattr(self, "sheet", None)
+        if scroll is None or not scroll.isVisible():
+            self._stop_drag_autoscroll()
+            return
+        if sheet is not None:
+            sheet_local = sheet.mapFromGlobal(global_pos)
+            if sheet_local.x() < -16 or sheet_local.x() > sheet.width() + 16:
+                self._stop_drag_autoscroll()
+                return
+        vp = scroll.viewport()
+        local_y = vp.mapFromGlobal(global_pos).y()
+        vp_h = vp.height()
+        if vp_h <= 0:
+            self._stop_drag_autoscroll()
+            return
+        margin = min(72, max(40, int(vp_h * 0.18)))
+        if local_y < margin:
+            ratio = max(0.0, min(1.0, (margin - local_y) / float(margin)))
+            speed = -max(3, int(round(4 + 16 * ratio)))
+        elif local_y > vp_h - margin:
+            ratio = max(0.0, min(1.0, (local_y - (vp_h - margin)) / float(margin)))
+            speed = max(3, int(round(4 + 16 * ratio)))
+        else:
+            speed = 0
+        self._drag_autoscroll_speed = speed
+        if speed != 0:
+            if not self._drag_autoscroll_timer.isActive():
+                self._drag_autoscroll_timer.start()
+        else:
+            self._drag_autoscroll_timer.stop()
+
+    def _tick_drag_autoscroll(self):
+        speed = getattr(self, "_drag_autoscroll_speed", 0)
+        scroll = getattr(self, "scroll", None)
+        if speed == 0 or scroll is None or not self.isVisible():
+            self._stop_drag_autoscroll()
+            return
+        bar = scroll.verticalScrollBar()
+        new_val = max(bar.minimum(), min(bar.maximum(), bar.value() + speed))
+        if new_val != bar.value():
+            bar.setValue(new_val)
+        else:
+            self._stop_drag_autoscroll()
+
+    def _stop_drag_autoscroll(self):
+        self._drag_autoscroll_speed = 0
+        timer = getattr(self, "_drag_autoscroll_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
     def eventFilter(self, watched, event):
         t = event.type()
         if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
             pos_in_w = event.position().toPoint() if hasattr(event, "position") else event.pos()
             global_pos = watched.mapToGlobal(pos_in_w)
+            self._update_drag_autoscroll(global_pos)
             w = self._widget_at(global_pos)
-            if (w is not None and is_open_drop_target(w.item_data)
-                    and (event.mimeData().hasFormat(STACKY_ITEM_MIME) or event.mimeData().hasUrls())):
-                # 落点是可打开的图标：改用 LinkAction，光标不再带「复制 +」
+            if w is not None and can_open_dropped_with_program(event.mimeData(), w.item_data):
+                # 落点是可接管当前拖放的图标：改用 LinkAction，光标不再带「复制 +」
                 event.setDropAction(Qt.DropAction.LinkAction)
+                event.accept()
+                return True
+            if w is not None and is_internal_item_drag(event.mimeData()):
+                event.setDropAction(Qt.DropAction.MoveAction)
                 event.accept()
                 return True
             if is_drop_acceptable(event.mimeData()):
                 event.acceptProposedAction()
                 return True
         elif t == QEvent.Type.Drop:
+            self._stop_drag_autoscroll()
             pos_in_w = event.position().toPoint() if hasattr(event, "position") else event.pos()
             global_pos = watched.mapToGlobal(pos_in_w)
             if self._handle_overlay_drop(event.mimeData(), global_pos):
                 self._internal_drawer_drag_handled = True
                 w = self._widget_at(global_pos)
-                if w is not None and is_open_drop_target(w.item_data):
+                if w is not None and can_open_dropped_with_program(event.mimeData(), w.item_data):
                     event.setDropAction(Qt.DropAction.LinkAction)
                     event.accept()
                 else:
@@ -2515,15 +2609,19 @@ class HeroExpandedFolderOverlay(QWidget):
             event.ignore()
 
     def dragMoveEvent(self, event):
+        pos_in_w = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self._update_drag_autoscroll(self.mapToGlobal(pos_in_w))
         if is_drop_acceptable(event.mimeData()):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragLeaveEvent(self, event):
+        self._stop_drag_autoscroll()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
+        self._stop_drag_autoscroll()
         pos_in_w = event.position().toPoint() if hasattr(event, "position") else event.pos()
         global_pos = self.mapToGlobal(pos_in_w)
         if self._handle_overlay_drop(event.mimeData(), global_pos):
@@ -2552,6 +2650,7 @@ class HeroExpandedFolderOverlay(QWidget):
         painter.end()
 
     def closeEvent(self, event):
+        self._stop_drag_autoscroll()
         if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer:
             self._search_debounce_timer.stop()
         if hasattr(self, "morph_anim") and self.morph_anim:
@@ -2980,6 +3079,9 @@ class HeroExpandedFolderOverlay(QWidget):
         self.grid_layout.setRowStretch(current_row + 1, 1)
 
     def update_items(self, new_items: List[Dict[str, Any]]):
+        saved_scroll = 0
+        if hasattr(self, "scroll") and self.scroll is not None:
+            saved_scroll = self.scroll.verticalScrollBar().value()
         real_items = [it for it in new_items if it and (it.get("path") or it.get("name"))]
         self.items = real_items
         self.refresh_subgroups()
@@ -2987,6 +3089,14 @@ class HeroExpandedFolderOverlay(QWidget):
             self.on_search_text_changed(self.search_input.text(), reset_selection=False)
         else:
             self.apply_current_filters()
+        if saved_scroll > 0 and hasattr(self, "scroll") and self.scroll is not None:
+            def _restore_scroll():
+                try:
+                    bar = self.scroll.verticalScrollBar()
+                    bar.setValue(min(saved_scroll, bar.maximum()))
+                except RuntimeError:
+                    pass
+            QTimer.singleShot(0, _restore_scroll)
 
     def on_child_item_changed(self, orig_item: Dict[str, Any], updated_item: Dict[str, Any]):
         for idx, item in enumerate(self.items):

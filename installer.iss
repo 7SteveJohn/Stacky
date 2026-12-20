@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for Stacky (灵叠)
 #define MyAppName "Stacky 灵叠"
-#define MyAppVersion "1.0.5"
+#define MyAppVersion "1.0.5-fix"
 #define MyAppPublisher "Stacky Desktop Labs"
 #define MyAppExeName "BigFolderLauncher.exe"
 #define SourceAppDir "dist\BigFolderLauncher"

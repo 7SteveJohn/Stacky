@@ -320,6 +320,47 @@ def resolve_shortcut_target(path: str) -> str:
     return os.path.normcase(os.path.abspath(path)).lower()
 
 
+_DEAD_SHORTCUT_IGNORED_HOSTS = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "explorer.exe",
+    "rundll32.exe", "wscript.exe", "cscript.exe", "msiexec.exe",
+}
+
+
+def _get_lnk_raw_target(lnk_path: str) -> str:
+    """仅读取 .lnk 快捷方式的原始 TargetPath（不含启动参数，不回退到自身路径）。"""
+    if not lnk_path or not lnk_path.lower().endswith(".lnk") or not os.path.isfile(lnk_path):
+        return ""
+    try:
+        import win32com.client
+        shell = win32com.client.Dispatch("WScript.Shell")
+        sc = shell.CreateShortcut(lnk_path)
+        return (sc.TargetPath or "").strip().strip('"')
+    except Exception:
+        return ""
+
+
+def is_dead_shortcut(lnk_path: str) -> bool:
+    """判断托管 .lnk 快捷方式的目标程序是否已被卸载/删除（严格防误删）。"""
+    if not lnk_path or not lnk_path.lower().endswith(".lnk") or not os.path.isfile(lnk_path):
+        return False
+    target = _get_lnk_raw_target(lnk_path)
+    if not target:
+        return False
+    expanded = os.path.expandvars(target)
+    if len(expanded) < 3 or expanded[1] != ":" or expanded[2] not in ("\\", "/"):
+        return False
+    drive_root = expanded[:2] + "\\"
+    if not os.path.exists(drive_root):
+        # 移动硬盘/U盘暂时未挂载，绝不误删
+        return False
+    low = expanded.lower()
+    if "\\windowsapps\\" in low or os.path.basename(low) in _DEAD_SHORTCUT_IGNORED_HOSTS:
+        return False
+    if os.path.exists(expanded):
+        return False
+    return True
+
+
 def clean_shortcut_name(base_name: str) -> str:
     """Strips ' (1)', ' (2)', ' - 快捷方式', etc. for deduplication comparison."""
     name, ext = os.path.splitext(base_name)
@@ -588,6 +629,10 @@ class ManagedStorageEngine(QObject):
         self._desktop_watch_enabled: bool = False
         self._recently_moved_out: set = set()
         self._notified_unremovable: set = set()
+        self._uninstall_watch_paths: Dict[str, int] = {}
+        self._uninstall_watch_timer = QTimer(self)
+        self._uninstall_watch_timer.setInterval(3000)
+        self._uninstall_watch_timer.timeout.connect(self._poll_tracked_uninstalls)
 
         # Auto-import Stacky storage folders if present and initialize watchers
         self.import_existing_storage_folders()
@@ -597,6 +642,8 @@ class ManagedStorageEngine(QObject):
         """Stops the debounce timer and unhooks all watched directories."""
         self.debounce_timer.stop()
         self._desktop_sync_timer.stop()
+        self._uninstall_watch_timer.stop()
+        self._uninstall_watch_paths.clear()
         self._desktop_watch_enabled = False
         self._pending_sync_folders.clear()
         self._pending_root_changed = False
@@ -2001,7 +2048,102 @@ class ManagedStorageEngine(QObject):
             for d_dir in desktop_dirs:
                 notify_shell_change(d_dir)
 
+        # 桌面/开始菜单变动常伴随卸载操作，顺手静默清理托管目录里已确认失效的 .lnk 死链
+        self.prune_dead_shortcuts()
+
         return synced_paths
+
+    def track_uninstalled_candidate(self, item_path: str, max_checks: int = 40) -> None:
+        """将拖入卸载/强删工具的托管快捷方式加入短周期追踪，目标消失后自动移入回收站。"""
+        if not item_path or not item_path.lower().endswith(".lnk"):
+            return
+        if not self.is_in_managed_storage(item_path):
+            return
+        norm = normalize_fs_path(item_path)
+        self._uninstall_watch_paths[norm] = max(1, int(max_checks))
+        if not self._uninstall_watch_timer.isActive():
+            self._uninstall_watch_timer.start()
+
+    def _poll_tracked_uninstalls(self) -> None:
+        if not self._uninstall_watch_paths:
+            self._uninstall_watch_timer.stop()
+            return
+        remaining: Dict[str, int] = {}
+        to_prune: List[str] = []
+        affected_folders: set = set()
+        for path_key, ticks in list(self._uninstall_watch_paths.items()):
+            if not os.path.exists(path_key):
+                affected_folders.add(os.path.basename(os.path.dirname(path_key)))
+                continue
+            if is_dead_shortcut(path_key):
+                to_prune.append(path_key)
+                continue
+            if ticks > 1:
+                remaining[path_key] = ticks - 1
+        self._uninstall_watch_paths = remaining
+        if to_prune:
+            self.prune_dead_shortcuts(target_paths=to_prune)
+        for fn in affected_folders:
+            if fn:
+                self.sync_folder_from_storage(fn, force=True)
+        if not self._uninstall_watch_paths:
+            self._uninstall_watch_timer.stop()
+
+    def prune_dead_shortcuts(
+        self,
+        folder_names: Optional[List[str]] = None,
+        target_paths: Optional[List[str]] = None,
+    ) -> List[str]:
+        """安全清理托管文件夹内指向已不存在本地程序的失效 .lnk（移入回收站，可恢复）。"""
+        removed: List[str] = []
+        affected_folders: set = set()
+        candidates: List[str] = []
+
+        if target_paths is not None:
+            for p in target_paths:
+                if p and self.is_in_managed_storage(p) and os.path.isfile(p):
+                    candidates.append(p)
+        else:
+            root = self.get_root_path()
+            if not root or not os.path.isdir(root):
+                return []
+            if folder_names is None:
+                names = [
+                    f.get("name", "")
+                    for f in self.config_manager.get_folders()
+                    if f.get("name") and self.is_folder_storage_mapped(f.get("name", ""))
+                ]
+            else:
+                names = [n for n in folder_names if n]
+            for fn in names:
+                folder_dir = self.get_folder_storage_path(fn)
+                if not os.path.isdir(folder_dir):
+                    continue
+                try:
+                    for entry in os.listdir(folder_dir):
+                        if entry.lower().endswith(".lnk"):
+                            full = os.path.join(folder_dir, entry)
+                            if os.path.isfile(full):
+                                candidates.append(full)
+                except OSError:
+                    continue
+
+        for lnk_path in candidates:
+            if is_protected_system_path(lnk_path):
+                continue
+            if not is_dead_shortcut(lnk_path):
+                continue
+            base_name = os.path.basename(lnk_path)
+            parent_folder = os.path.basename(os.path.dirname(lnk_path))
+            if send_to_recycle_bin(lnk_path):
+                removed.append(lnk_path)
+                affected_folders.add(parent_folder)
+                self.operation_message.emit(f"检测到程序已卸载，已清理失效图标【{os.path.splitext(base_name)[0]}】", False)
+
+        for fn in affected_folders:
+            self.sync_folder_from_storage(fn, force=True)
+            notify_shell_change(self.get_folder_storage_path(fn))
+        return removed
 
 
 sys.modules.setdefault("storage_manager", sys.modules[__name__])

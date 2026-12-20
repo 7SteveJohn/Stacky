@@ -1231,6 +1231,7 @@ class BigFolderWindow(QWidget):
         drawer.folder_renamed.connect(self.on_drawer_folder_renamed)
         drawer.item_changed.connect(self.on_drawer_item_changed)
         drawer.item_removed.connect(self.on_drawer_item_removed)
+        drawer.item_moved.connect(self.on_drawer_item_moved)
         drawer.request_move_to_desktop.connect(self.on_request_move_to_desktop)
         drawer.request_recycle.connect(self.on_request_recycle)
         drawer.files_dropped.connect(self.on_drawer_files_dropped)
@@ -2106,6 +2107,19 @@ class BigFolderWindow(QWidget):
         self.rebuild_grid()
         # 顺序变化肉眼可见，不再弹提示（误触拖拽时这条提示尤其吵）
 
+    def on_drawer_item_moved(self, from_idx: int, to_idx: int):
+        """抽屉内手动拖拽重排：采用移动插入语义，后面的图标拽到前面时中间项顺次后移。"""
+        folder = self.get_current_folder()
+        items = [it for it in list(folder.get("items", [])) if it and (it.get("path") or it.get("name"))]
+        if not (0 <= from_idx < len(items) and 0 <= to_idx < len(items)) or from_idx == to_idx:
+            return
+        moved = items.pop(from_idx)
+        items.insert(to_idx, moved)
+        self.set_current_folder_items(items)
+        self.rebuild_grid()
+        if self.is_drawer_open() and self.current_drawer:
+            self.current_drawer.update_items(items)
+
     def start_drag_hover_timer(self, mime_data=None):
         """外部文件拖入才自动展开；内部图标拖拽必须直接落到目标卡片。"""
         if mime_data is not None and is_internal_item_drag(mime_data):
@@ -2974,14 +2988,20 @@ class BigFolderWindowManager:
         # 交回系统，任务管理器里的常驻内存从 ~260MB 降到 ~30MB，且不影响状态。
         QTimer.singleShot(3000, desktop_layer.trim_process_working_set)
 
-        # 仅在真实桌面环境开启桌面更新快捷方式监听（offscreen 单测不监听真实桌面）
+        # 仅在真实桌面环境开启桌面更新快捷方式监听与失效图标清理（offscreen 单测不监听真实桌面）
         if not headless and self.shared_storage_engine is not None:
             if not getattr(self, "_shared_msg_connected", False):
                 self.shared_storage_engine.operation_message.connect(self._on_shared_storage_message)
                 self._shared_msg_connected = True
+            try:
+                from icon_utils import register_uninstall_drop_callback
+                register_uninstall_drop_callback(self.shared_storage_engine.track_uninstalled_candidate)
+            except Exception:
+                pass
             self.shared_storage_engine.enable_desktop_shortcut_watch(
                 self.config_manager.is_auto_sync_desktop_shortcuts_enabled()
             )
+            QTimer.singleShot(5000, self.shared_storage_engine.prune_dead_shortcuts)
 
     def _on_shared_storage_message(self, message: str, is_error: bool = False):
         """兜底显示共享存储引擎提示：若已有卡片窗口作为主接收者处理，则不重复弹窗。"""

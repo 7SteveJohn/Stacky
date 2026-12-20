@@ -25,7 +25,8 @@ from icon_utils import (
     create_squircle_path, parse_dropped_mime_data, is_drop_acceptable,
     extract_site_name_from_url, is_internal_item_drag,
     mark_cross_folder_drop, consume_cross_folder_drop, STACKY_ITEM_MIME,
-    draw_liquid_glass, open_dropped_with_program, is_open_drop_target
+    draw_liquid_glass, open_dropped_with_program, is_open_drop_target,
+    can_open_dropped_with_program
 )
 import ui_kit
 from web_dialog import AddWebBookmarkDialog
@@ -878,10 +879,8 @@ class AppSlotWidget(QWidget):
         # 「移到桌面」改由右键菜单显式触发。
 
     def _is_open_target_drag(self, mime_data) -> bool:
-        """本槽位是 shell 可打开的目标，且确实有东西被拖进来。"""
-        if not is_open_drop_target(self.item_data):
-            return False
-        return bool(mime_data and (mime_data.hasFormat(STACKY_ITEM_MIME) or mime_data.hasUrls()))
+        """本槽位是可接管当前拖放的程序目标（普通程序跳过 .lnk/.url，卸载/粉碎工具放行）。"""
+        return can_open_dropped_with_program(mime_data, self.item_data)
 
     @staticmethod
     def _accept_open_target(event):

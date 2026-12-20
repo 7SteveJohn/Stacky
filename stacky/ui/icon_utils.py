@@ -1387,30 +1387,99 @@ def dropped_source_path(mime_data) -> str:
     return files[0] if files else ""
 
 
-def open_dropped_with_program(mime_data, target_item) -> bool:
-    """恢复原生桌面语义：把文件拖到某个图标上 = 交给 shell 用该目标打开它。
+_UNINSTALL_SHREDDER_KEYWORDS = (
+    "hibit", "uninstaller", "uninst", "revo", "bcuninstaller",
+    "bulk crap uninstaller", "total uninstall", "geek uninstaller",
+    "iobit", "wise program uninstaller", "shredder", "eraser",
+    "filelocksmith", "lockhunter", "unlocker",
+    "卸载", "强力删除", "粉碎", "彻底删除",
+)
 
-    只接管 shell 可打开的非目录槽位；目录仍走收纳，自己拖自己不触发。
-    返回 True 表示这次拖放已被消费，调用方必须直接 return。
+_UNINSTALL_DROP_CALLBACK = None
+
+
+def register_uninstall_drop_callback(callback) -> None:
+    """注册拖放到卸载/强删/粉碎工具成功启动后的回调，参数为源路径字符串。"""
+    global _UNINSTALL_DROP_CALLBACK
+    _UNINSTALL_DROP_CALLBACK = callback
+
+
+def is_uninstall_or_shredder_target(item) -> bool:
+    """判断目标槽位是否为卸载器、强力删除或文件粉碎类工具。"""
+    if not isinstance(item, dict):
+        return False
+    candidates = [
+        (item.get("name") or "").strip(),
+        os.path.basename((item.get("path") or "").strip().strip('"')),
+    ]
+    raw_path = (item.get("path") or "").strip().strip('"')
+    if raw_path:
+        try:
+            resolved = resolve_shortcut_target(raw_path)
+            if resolved:
+                candidates.append(os.path.basename(resolved))
+        except Exception:
+            pass
+    haystack = " ".join(c for c in candidates if c).lower()
+    if not haystack:
+        return False
+    return any(kw in haystack for kw in _UNINSTALL_SHREDDER_KEYWORDS)
+
+
+def can_open_dropped_with_program(mime_data, target_item) -> bool:
+    """判断当前拖拽是否应由目标图标按「打开/处理文件」语义直接消费。
+
+    普通程序拖入 .lnk/.url 仍保持收纳或覆盖更新语义；
+    卸载器、强力删除与文件粉碎工具允许接管 .lnk/.url，支持桌面/同文件夹/跨文件夹直拖删除。
     """
     if not is_open_drop_target(target_item):
         return False
     src = dropped_source_path(mime_data)
     if not src:
         return False
-    # 桌面/外部快捷方式拖到卡片图标上时，始终走收纳或覆盖更新，不交给目标程序“打开快捷方式”
-    if os.path.splitext(src)[1].lower() in (".lnk", ".url"):
+    ext = os.path.splitext(src)[1].lower()
+    if ext in (".lnk", ".url") and not is_uninstall_or_shredder_target(target_item):
         return False
-    target = resolve_actual_path((target_item.get("path") or "").strip().strip('"'))
+    raw_target = (target_item.get("path") or "").strip().strip('"')
+    target = resolve_actual_path(raw_target)
     source = resolve_actual_path(src)
     if not target or not source:
         return False
-    if os.path.normcase(os.path.abspath(target)) == os.path.normcase(os.path.abspath(source)):
+    target_norm = os.path.normcase(os.path.abspath(target))
+    source_norm = os.path.normcase(os.path.abspath(source))
+    if target_norm == source_norm:
+        return False
+    if raw_target and os.path.normcase(os.path.abspath(os.path.expandvars(raw_target))) == source_norm:
+        return False
+    return True
+
+
+def open_dropped_with_program(mime_data, target_item) -> bool:
+    """恢复原生桌面语义：把文件拖到某个图标上 = 交给 shell 用该目标打开它。
+
+    只接管 shell 可打开的非目录槽位；目录仍走收纳，自己拖自己不触发。
+    对于卸载器/强力删除/文件粉碎工具，额外放行 .lnk/.url 并触发失效快捷方式追踪回调。
+    返回 True 表示这次拖放已被消费，调用方必须直接 return。
+    """
+    if not can_open_dropped_with_program(mime_data, target_item):
+        return False
+    src = dropped_source_path(mime_data)
+    raw_target = (target_item.get("path") or "").strip().strip('"')
+    target = resolve_actual_path(raw_target)
+    source = resolve_actual_path(src)
+    if not target or not source:
         return False
     try:
         res = ctypes.windll.shell32.ShellExecuteW(
             None, "open", target, f'"{source}"', os.path.dirname(target) or None, 1)
-        return res > 32
+        if res > 32:
+            if is_uninstall_or_shredder_target(target_item) and _UNINSTALL_DROP_CALLBACK:
+                try:
+                    _UNINSTALL_DROP_CALLBACK(source)
+                except Exception:
+                    pass
+            return True
+        return False
     except Exception:
         return False
 
