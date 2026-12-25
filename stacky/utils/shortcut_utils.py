@@ -319,6 +319,92 @@ def get_desktop_dir() -> str:
     fallback = os.path.expandvars(r"%USERPROFILE%\Desktop")
     return fallback if os.path.exists(fallback) else ""
 
+LEGACY_SHORTCUT_NAMES = ("仿手机大文件夹.lnk", "仿手机大文件夹启动台.lnk")
+LEGACY_START_MENU_SUBDIRS = ("仿手机大文件夹",)
+
+def get_start_menu_programs_dir() -> str:
+    """
+    Safely resolves the current user's Start Menu Programs directory.
+    """
+    try:
+        shell = win32com.client.Dispatch("WScript.Shell")
+        d = shell.SpecialFolders("Programs")
+        if d and os.path.exists(d):
+            return d
+    except Exception:
+        pass
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        # CSIDL_PROGRAMS = 0x0002
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0002, None, 0, buf) == 0:
+            if buf.value and os.path.exists(buf.value):
+                return buf.value
+    except Exception:
+        pass
+    fallback = os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs")
+    return fallback if os.path.exists(fallback) else ""
+
+def clean_legacy_shortcuts(desktop_dir: str = None, start_menu_dir: str = None, app_dir: str = None) -> int:
+    """
+    Removes legacy-branded shortcuts from the user's Desktop, Start Menu Programs
+    (including legacy Start Menu subfolder if empty after cleanup), and application directory.
+    Pass an explicit empty string "" for any parameter to skip that directory (useful in tests).
+    Returns the number of removed files.
+    """
+    target_desktop = get_desktop_dir() if desktop_dir is None else desktop_dir
+    target_start_menu = get_start_menu_programs_dir() if start_menu_dir is None else start_menu_dir
+    if app_dir is None:
+        if desktop_dir is None and start_menu_dir is None:
+            target_app_dir = (
+                os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else ROOT
+            )
+        else:
+            target_app_dir = ""
+    else:
+        target_app_dir = app_dir
+
+    removed = 0
+    seen_dirs = set()
+    for base_dir in (target_desktop, target_start_menu, target_app_dir):
+        if not base_dir or not os.path.isdir(base_dir):
+            continue
+        norm_dir = os.path.normcase(os.path.normpath(os.path.abspath(base_dir)))
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        for legacy_name in LEGACY_SHORTCUT_NAMES:
+            legacy_p = os.path.join(base_dir, legacy_name)
+            if os.path.exists(legacy_p):
+                try:
+                    os.remove(legacy_p)
+                    removed += 1
+                except Exception:
+                    pass
+
+    if target_start_menu and os.path.isdir(target_start_menu):
+        for sub_name in LEGACY_START_MENU_SUBDIRS:
+            sub_dir = os.path.join(target_start_menu, sub_name)
+            if not os.path.isdir(sub_dir):
+                continue
+            for legacy_name in LEGACY_SHORTCUT_NAMES:
+                legacy_p = os.path.join(sub_dir, legacy_name)
+                if os.path.exists(legacy_p):
+                    try:
+                        os.remove(legacy_p)
+                        removed += 1
+                    except Exception:
+                        pass
+            try:
+                if not os.listdir(sub_dir):
+                    os.rmdir(sub_dir)
+            except Exception:
+                pass
+
+    return removed
+
 def auto_heal_shortcut(
     lnk_path: str,
     expected_target: str,
@@ -367,7 +453,8 @@ def generate_mydock_shortcut(
     project_dir: str = None,
     heal_only: bool = False,
     desktop_dir: str = None,
-    create_desktop: bool = True
+    create_desktop: bool = True,
+    start_menu_dir: str = None
 ) -> str:
     """
     Generates and/or self-heals a dedicated shortcut for a Dock launcher / Desktop.
@@ -404,18 +491,29 @@ def generate_mydock_shortcut(
     lnk_name = "Stacky 灵叠启动台.lnk"
     output_project_lnk = os.path.join(project_dir, lnk_name)
 
-    target_desktop = desktop_dir if desktop_dir is not None else get_desktop_dir()
+    real_desktop = get_desktop_dir()
+    target_desktop = desktop_dir if desktop_dir is not None else real_desktop
     desktop_lnk = os.path.join(target_desktop, "Stacky 灵叠.lnk") if target_desktop and os.path.exists(target_desktop) else ""
 
-    # Clean up legacy shortcuts on desktop
-    if target_desktop and os.path.exists(target_desktop):
-        for legacy_name in ["仿手机大文件夹.lnk", "仿手机大文件夹启动台.lnk"]:
-            legacy_p = os.path.join(target_desktop, legacy_name)
-            if os.path.exists(legacy_p):
-                try:
-                    os.remove(legacy_p)
-                except Exception:
-                    pass
+    # Clean up legacy shortcuts on desktop and Start Menu Programs.
+    # If caller explicitly passed an isolated custom desktop_dir (e.g. unit test) without start_menu_dir,
+    # avoid touching the user's real Start Menu.
+    if start_menu_dir is not None:
+        target_start_menu = start_menu_dir
+    elif desktop_dir is None or (
+        real_desktop
+        and os.path.normcase(os.path.normpath(os.path.abspath(target_desktop)))
+        == os.path.normcase(os.path.normpath(os.path.abspath(real_desktop)))
+    ):
+        target_start_menu = get_start_menu_programs_dir()
+    else:
+        target_start_menu = ""
+
+    clean_legacy_shortcuts(
+        desktop_dir=target_desktop,
+        start_menu_dir=target_start_menu,
+        app_dir=project_dir,
+    )
 
     if heal_only:
         if os.path.exists(output_project_lnk):

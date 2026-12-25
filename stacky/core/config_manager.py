@@ -408,18 +408,18 @@ class ConfigManager:
     # --- Multi-Instance Management APIs ---
 
     def sort_folders_by_usage(self, auto_save: bool = True) -> int:
-        """把常用的几项提到文件夹第一页：按场景加权分降序，同分保持原顺序。
+        """把常用的几项提到文件夹第一页：按近期有效使用分降序，同分保持原顺序。
 
         卡片第一页与展开抽屉共用 items 顺序，排一次两边同时生效。
-        全 0 分（无使用记录）时顺序不变，不会一上线就打乱原有排布。
+        全 0 分（无有效近期使用记录）时顺序不变，不会一上线就打乱原有排布。
         """
-        from usage_tracker import suggest_score
+        from usage_tracker import folder_usage_score
         changed = 0
         for folder in self.get_folders():
             items = folder.get("items")
             if not isinstance(items, list) or len(items) < 2:
                 continue
-            scores = [suggest_score(it.get("path", "")) for it in items]
+            scores = [folder_usage_score(it.get("path", "")) for it in items]
             order = sorted(range(len(items)), key=lambda i: (-scores[i], i))
             if order != list(range(len(items))):
                 folder["items"] = [items[i] for i in order]

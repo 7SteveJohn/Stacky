@@ -131,17 +131,31 @@ class GlassPanel(QWidget):
 
 
 class _AppButton(QToolButton):
-    """真实应用图标 + 名称；点击直达，右键可排除推荐。"""
+    """真实应用图标 + 名称；跟随全局双击/单击打开方式，右键可排除推荐。"""
 
-    def __init__(self, parent, on_dismiss=None):
+    def __init__(self, parent, on_dismiss=None, open_mode: str = "single",
+                 get_open_mode=None):
         super().__init__(parent)
         self.path = ""
         self._raw_name = ""
         self._on_dismiss = on_dismiss
+        self.open_mode = open_mode
+        self._get_open_mode = get_open_mode
+        self._last_launch_ts = 0.0
         self.setAutoRaise(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.set_light_mode(False)
-        self.clicked.connect(self._launch)
+        self.clicked.connect(self._on_clicked)
+
+    def _resolve_open_mode(self) -> str:
+        if callable(self._get_open_mode):
+            try:
+                mode = self._get_open_mode()
+                if mode in ("single", "double"):
+                    return mode
+            except Exception:
+                pass
+        return self.open_mode if self.open_mode in ("single", "double") else "double"
 
     def set_light_mode(self, is_light: bool):
         if is_light:
@@ -170,14 +184,34 @@ class _AppButton(QToolButton):
         self.setToolTip(raw)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
 
+    def _on_clicked(self):
+        if self._resolve_open_mode() == "single":
+            self._launch()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._resolve_open_mode() == "double":
+                self._launch()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def _launch(self):
-        if self.path:
-            safe_launch_target(self.path)
+        if not self.path:
+            return
+        now = time.monotonic()
+        if now - self._last_launch_ts < 0.35:
+            return
+        self._last_launch_ts = now
+        safe_launch_target(self.path)
 
     def contextMenuEvent(self, event):
         if not self._on_dismiss or not self.path:
             return
         menu = QMenu(self)
+        win = self.window()
+        if win is not None and hasattr(win, "theme"):
+            menu.setStyleSheet(_get_widget_menu_qss(getattr(win, "theme", "dark")))
         action = menu.addAction("不再推荐")
         if action and menu.exec(event.globalPos()) == action:
             self._on_dismiss(self.path)
@@ -207,7 +241,7 @@ class _BatteryBarRow(QWidget):
             self._wired = False
             self._low = False
         else:
-            self._name = (row.get("label") or _SHORT.get(row.get("key"), "")).strip()
+            self._name = (row.get("label") or _short_device_label(row)).strip()
             self._percent = row.get("percent")
             self._wired = bool(row.get("wired"))
             self._low = bool(row.get("low"))
@@ -334,9 +368,18 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self.grid = QGridLayout(self._apps_layer)
         self.buttons = []
         for i in range(limit):
-            button = _AppButton(self._apps_layer, on_dismiss=self._dismiss)
+            button = _AppButton(
+                self._apps_layer,
+                on_dismiss=self._dismiss,
+                open_mode="double",
+                get_open_mode=self._get_open_mode,
+            )
             self.grid.addWidget(button, i // 4, i % 4)
             self.buttons.append(button)
+        self._apps_empty = QLabel("使用常用应用后将自动出现在这里", self._apps_layer)
+        self._apps_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._apps_empty.setWordWrap(True)
+        self._apps_empty.hide()
 
         # 第 2 页：5 台外设电量进度条容器
         self._battery_layer = QWidget(cw)
@@ -379,6 +422,13 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self.grid.setSpacing(6 if compact else 10)
         self._icon = 38 if compact else 44
         self._name_w = max(48, (body_w - pad_x * 2 - 18) // 4)
+        if hasattr(self, "_apps_empty") and self._apps_empty is not None:
+            self._apps_empty.setGeometry(pad_x, 0, max(80, body_w - pad_x * 2), body_h)
+            is_light_a = (getattr(self, "theme", "dark") == "light")
+            c_a = "rgba(15,23,42,0.48)" if is_light_a else "rgba(255,255,255,0.46)"
+            self._apps_empty.setStyleSheet(
+                f"color:{c_a};font-size:12px;font-family:'Microsoft YaHei UI','Segoe UI',sans-serif;background:transparent;"
+            )
 
         self._battery_layer.setGeometry(pad_x, body_top + 4,
                                         max(120, w - pad_x * 2 - right_rail),
@@ -533,12 +583,54 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self._place_resize_grip()
         self.update()
 
+    def _get_open_mode(self) -> str:
+        if self.config_manager is not None and hasattr(self.config_manager, "get_open_mode_for_card"):
+            try:
+                mode = self.config_manager.get_open_mode_for_card()
+                if mode in ("single", "double"):
+                    return mode
+            except Exception:
+                pass
+        return "double"
+
+    def _set_open_app_mode(self, mode: str):
+        if self.config_manager is not None and hasattr(self.config_manager, "set_open_app_mode"):
+            self.config_manager.set_open_app_mode(mode)
+        if self.manager is not None:
+            windows = getattr(self.manager, "windows", None)
+            if isinstance(windows, dict):
+                for win in list(windows.values()):
+                    try:
+                        if hasattr(win, "rebuild_grid"):
+                            win.rebuild_grid()
+                        drawer = getattr(win, "current_drawer", None)
+                        if drawer is not None and not getattr(drawer, "is_closing", False):
+                            if hasattr(drawer, "apply_open_app_mode"):
+                                drawer.apply_open_app_mode(mode)
+                    except Exception:
+                        pass
+
     def contextMenuEvent(self, event):
         menu = QMenu(self)
         menu.setStyleSheet(_get_widget_menu_qss(self.theme))
         act_toggle = menu.addAction("查看外设电量" if self._page == 0 else "返回此刻建议")
         act_refresh = menu.addAction("刷新推荐")
         act_bat = menu.addAction("立即刷新电量")
+
+        open_mode_actions = {}
+        if self.config_manager is not None and hasattr(self.config_manager, "get_open_app_mode"):
+            open_mode_menu = menu.addMenu("打开方式")
+            open_mode_menu.setStyleSheet(menu.styleSheet())
+            curr_open_mode = self.config_manager.get_open_app_mode()
+            for m_k, m_name in (
+                ("double", "双击打开（推荐）"),
+                ("hybrid", "双层模式（卡片单击 · 抽屉双击）"),
+                ("single", "单击打开"),
+            ):
+                prefix = "● " if curr_open_mode == m_k else "○ "
+                act_m = open_mode_menu.addAction(f"{prefix}{m_name}")
+                open_mode_actions[act_m] = m_k
+
         act_split = None
         if self.manager is not None and hasattr(self.manager, "set_standalone_battery_enabled"):
             cfg = self.config_manager.get_home_cards_config() if self.config_manager else {}
@@ -553,6 +645,8 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
                 self.refresh()
             elif act is act_bat and self.manager is not None:
                 self.manager._refresh_battery()
+            elif act in open_mode_actions:
+                self._set_open_app_mode(open_mode_actions[act])
             elif act_split is not None and act is act_split and self.manager is not None:
                 self.manager.set_standalone_battery_enabled(act_split.isChecked())
 
@@ -583,14 +677,19 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self._context = detect_desktop_context(self._battery_rows)
         self._update_header()
         self._relayout()
-        picks = usage_tracker.recommend_weekly(self._items, self._limit)
+        picks = usage_tracker.recommend_weekly(self._items, self._limit, require_exists=True)
         max_w = getattr(self, "_name_w", 64)
+        has_picks = bool(picks)
         for i, button in enumerate(self.buttons):
             if i < len(picks):
                 button.set_item(picks[i], self._icon, max_w)
                 button.show()
             else:
                 button.hide()
+        if hasattr(self, "_apps_empty") and self._apps_empty is not None:
+            self._apps_empty.setVisible(not has_picks)
+            if not has_picks:
+                self._apps_empty.raise_()
 
 
 class BatteryPanel(BaseDesktopWidgetWindow):
@@ -732,7 +831,7 @@ class BatteryPanel(BaseDesktopWidgetWindow):
                 cell.setText("")
                 continue
             row = self._last_rows[i]
-            name = _SHORT.get(row.get("key"), row.get("label", "")[:6])
+            name = _short_device_label(row)
             pct = row.get("percent")
             if row.get("wired"):
                 value = "有线"

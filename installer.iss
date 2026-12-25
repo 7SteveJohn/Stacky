@@ -1,12 +1,12 @@
 ; Inno Setup 6 Script for Stacky (灵叠)
 #define MyAppName "Stacky 灵叠"
-#define MyAppVersion "1.0.5-fix"
+#define MyAppVersion "1.0.6-beta"
 #define MyAppPublisher "Stacky Desktop Labs"
 #define MyAppExeName "BigFolderLauncher.exe"
 #define SourceAppDir "dist\BigFolderLauncher"
 
 [Setup]
-AppId={{8B3654E7-B647-4E9A-A37F-C8659101BC4F}}
+AppId={{8B3654E7-B647-4E9A-A37F-C8659101BC4F}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -43,7 +43,18 @@ Name: "autostart"; Description: "开机自动启动"; GroupDescription: "{cm:Add
 ; 1. 保留用户个人配置与数据：更新/覆盖安装时绝对不覆盖现有 config.json！
 Source: "{#SourceAppDir}\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
 ; 2. 完整覆盖更新程序二进制及 PySide6/VC++ 运行时组件（含只读属性强制覆盖与卸载清理）
-Source: "{#SourceAppDir}\*"; DestDir: "{app}"; Excludes: "config.json,*.old_locked_*"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly uninsremovereadonly
+Source: "{#SourceAppDir}\*"; DestDir: "{app}"; Excludes: "config.json,.usage_stats.json,*.old_locked_*"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly uninsremovereadonly
+
+[InstallDelete]
+Type: files; Name: "{autoprograms}\仿手机大文件夹.lnk"
+Type: files; Name: "{autoprograms}\仿手机大文件夹启动台.lnk"
+Type: files; Name: "{autoprograms}\仿手机大文件夹\仿手机大文件夹.lnk"
+Type: files; Name: "{autoprograms}\仿手机大文件夹\仿手机大文件夹启动台.lnk"
+Type: dirifempty; Name: "{autoprograms}\仿手机大文件夹"
+Type: files; Name: "{autodesktop}\仿手机大文件夹.lnk"
+Type: files; Name: "{autodesktop}\仿手机大文件夹启动台.lnk"
+Type: files; Name: "{app}\仿手机大文件夹.lnk"
+Type: files; Name: "{app}\仿手机大文件夹启动台.lnk"
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.old_locked_*"
@@ -83,13 +94,19 @@ begin
     Result := RemoveQuotes(PrevDir);
     Exit;
   end;
-  // 4. 自动检测历史已有安装目录（如用户曾安装在 D:\BigFolderLauncher）
+  // 4. 兼容历史双右括号版本 (1.0.4) 的旧卸载注册表安装路径
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8B3654E7-B647-4E9A-A37F-C8659101BC4F}}_is1', 'InstallLocation', PrevDir) and (PrevDir <> '') then
+  begin
+    Result := RemoveQuotes(PrevDir);
+    Exit;
+  end;
+  // 5. 自动检测历史已有安装目录（如用户曾安装在 D:\BigFolderLauncher）
   if DirExists('D:\BigFolderLauncher') then
   begin
     Result := 'D:\BigFolderLauncher';
     Exit;
   end;
-  // 5. 首次全新安装默认路径
+  // 6. 首次全新安装默认路径
   Result := ExpandConstant('{localappdata}\Programs\BigFolderLauncher');
 end;
 
@@ -167,6 +184,30 @@ begin
   end;
 end;
 
+procedure CleanLegacyRegistryArtifacts(const AppDir: String);
+var
+  LegacyUninstallKey, MuiCacheKey, AppExePath: String;
+begin
+  // 清理历史双右括号 AppId 遗留的重复卸载注册表键
+  LegacyUninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8B3654E7-B647-4E9A-A37F-C8659101BC4F}}_is1';
+  if RegKeyExists(HKCU, LegacyUninstallKey) then
+  begin
+    if RegDeleteKeyIncludingSubkeys(HKCU, LegacyUninstallKey) then
+      Log('Removed legacy duplicated uninstall key: ' + LegacyUninstallKey)
+    else
+      Log('Warning: Failed to remove legacy uninstall key: ' + LegacyUninstallKey);
+  end;
+
+  // 清理 MuiCache 中旧版程序友好名缓存
+  if AppDir <> '' then
+  begin
+    MuiCacheKey := 'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache';
+    AppExePath := AddBackslash(AppDir) + '{#MyAppExeName}';
+    RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.FriendlyAppName');
+    RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.ApplicationCompany');
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppDir, AppExe, OpenGlDll: String;
@@ -176,6 +217,9 @@ begin
   Result := '';
   NeedsRestart := False;
   AppDir := ExpandConstant('{app}');
+
+  CleanLegacyRegistryArtifacts(AppDir);
+
   if not DirExists(AppDir) then
     Exit;
 

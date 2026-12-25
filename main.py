@@ -141,7 +141,7 @@ import ui_kit
 from ui_kit import apply_global_style
 from main_window import BigFolderWindow, BigFolderWindowManager
 from shortcut_utils import generate_mydock_shortcut
-from autostart_utils import clean_legacy_autostart
+from autostart_utils import clean_legacy_autostart, heal_autostart_if_enabled
 
 class TaskbarCreatedFilter(QAbstractNativeEventFilter):
     """
@@ -386,6 +386,10 @@ def main():
     # Auto-heal shortcuts and purge legacy autostart on startup
     try:
         clean_legacy_autostart()
+    except Exception:
+        pass
+    try:
+        heal_autostart_if_enabled()
     except Exception:
         pass
     try:
