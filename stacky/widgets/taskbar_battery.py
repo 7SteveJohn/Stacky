@@ -131,6 +131,82 @@ def draw_peripheral_glyph(p: QPainter, rect: QRectF, kind: str, color: QColor):
 
 # --- Win32 任务栏几何与全屏避让（纯微软公开 API）---
 
+SAFE_FALLBACK_TRAY_W = 280
+
+
+def _is_valid_taskbar_rect(tb_rect: Optional[Tuple[int, int, int, int]]) -> bool:
+    if not tb_rect or len(tb_rect) != 4:
+        return False
+    tb_l, tb_t, tb_r, tb_b = tb_rect
+    return (tb_r - tb_l >= 300) and (tb_b - tb_t >= 24)
+
+
+def _is_valid_tray_rect(
+    tb_rect: Tuple[int, int, int, int],
+    tray_rect: Optional[Tuple[int, int, int, int]],
+) -> bool:
+    if not tray_rect or len(tray_rect) != 4:
+        return False
+    tb_l, tb_t, tb_r, tb_b = tb_rect
+    tr_l, tr_t, tr_r, tr_b = tray_rect
+    return (
+        (tr_r - tr_l >= 60)
+        and (tb_l + 100 < tr_l < tb_r - 60)
+        and (tr_t >= tb_t - 4)
+        and (tr_b <= tb_b + 4)
+    )
+
+
+def _compute_taskbar_bar_x(
+    tb_rect: Optional[Tuple[int, int, int, int]],
+    tray_rect: Optional[Tuple[int, int, int, int]],
+    bar_w: int,
+    right_margin: Optional[int],
+    auto_right_margin: Optional[int] = None,
+    first_valid_tray_ts: Optional[float] = None,
+    now: Optional[float] = None,
+) -> Tuple[Optional[int], Optional[int], Optional[float], int, bool]:
+    """计算任务栏电量条的逻辑 X 坐标及防撞护栏（纯函数，便于单测）。
+
+    返回: (x, new_auto_right_margin, new_first_valid_tray_ts, max_safe_right, tray_valid)
+    当 tb_rect 非法时返回 (None, auto_right_margin, first_valid_tray_ts, 0, False)。
+    """
+    if not _is_valid_taskbar_rect(tb_rect):
+        return None, auto_right_margin, first_valid_tray_ts, 0, False
+
+    tb_l, tb_t, tb_r, tb_b = tb_rect
+    bar_w = max(0, int(bar_w))
+    tray_valid = _is_valid_tray_rect(tb_rect, tray_rect)
+
+    raw_max_safe = (tray_rect[0] - 8) if tray_valid else (tb_r - SAFE_FALLBACK_TRAY_W)
+    max_safe_right = max(tb_l + 8 + bar_w, int(raw_max_safe))
+
+    new_auto = auto_right_margin
+    new_first_ts = first_valid_tray_ts
+    cur_ts = time.monotonic() if now is None else float(now)
+
+    if right_margin is not None:
+        desired_right = tb_r - int(right_margin)
+        target_right = min(desired_right, max_safe_right)
+    else:
+        if tray_valid:
+            tr_l = tray_rect[0]
+            ideal_margin = max(8, tb_r - (tr_l - 20))
+            if new_first_ts is None:
+                new_first_ts = cur_ts
+            if new_auto is None or (cur_ts - new_first_ts <= 20.0):
+                new_auto = ideal_margin
+            elif (new_auto - ideal_margin) > 80:
+                new_auto = ideal_margin
+        eff_margin = new_auto if new_auto is not None else SAFE_FALLBACK_TRAY_W
+        target_right = min(tb_r - int(eff_margin), max_safe_right)
+
+    min_x = tb_l + 8
+    max_x = max(min_x, max_safe_right - bar_w)
+    x = max(min_x, min(max_x, int(target_right - bar_w)))
+    return x, new_auto, new_first_ts, max_safe_right, tray_valid
+
+
 def _win32_taskbar_anchor() -> Tuple[Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]], bool]:
     """返回 (taskbar_rect, tray_rect, taskbar_visible)；物理像素。"""
     if os.name != "nt":
@@ -483,6 +559,7 @@ class TaskbarBatteryBar(QWidget):
     """嵌入 Windows 任务栏托盘区左侧的极简外设电量条（复用 Stacky 超椭圆磨砂风格）。"""
 
     selection_changed = Signal(list)
+    right_margin_changed = Signal(int)
     offset_changed = Signal(int)
     lock_changed = Signal(bool)
     refresh_requested = Signal()
@@ -508,17 +585,23 @@ class TaskbarBatteryBar(QWidget):
         self.opacity = 0.90
         self._rows: List[Dict] = []
         self._selected_keys: List[str] = []
+        self._right_margin: Optional[int] = None
+        self._auto_right_margin: Optional[int] = None
+        self._first_valid_tray_ts: Optional[float] = None
         self._offset_x: int = 0
         self._locked: bool = False
         self._enabled = True
         self._drag_start_x = 0
-        self._drag_orig_offset = 0
+        self._drag_orig_right_margin: int = SAFE_FALLBACK_TRAY_W
+        self._drag_tb_rect: Optional[Tuple[int, int, int, int]] = None
+        self._drag_tray_rect: Optional[Tuple[int, int, int, int]] = None
+        self._last_tb_rect: Optional[Tuple[int, int, int, int]] = None
+        self._last_tray_rect: Optional[Tuple[int, int, int, int]] = None
         self._dragging = False
         self._drag_moved = False
         self._hovered = False
         self._popup_closed_at = 0.0
         self._active_popup = None
-        self._stable_anchor_right: Optional[int] = None
         self._seg_rects: List[Tuple[QRectF, Dict]] = []
 
         self._load_prefs()
@@ -535,6 +618,16 @@ class TaskbarBatteryBar(QWidget):
         hc = self.config_manager.get_home_cards_config()
         keys = hc.get("taskbar_battery_keys")
         self._selected_keys = [str(k) for k in keys] if isinstance(keys, list) else []
+        raw_rm = hc.get("taskbar_battery_right_margin")
+        if raw_rm is not None and not isinstance(raw_rm, bool):
+            try:
+                val = int(raw_rm)
+                self._right_margin = val if val >= 0 else None
+            except Exception:
+                self._right_margin = None
+        else:
+            self._right_margin = None
+        # 首次迁移保护：若 taskbar_battery_right_margin 为 None，绝不叠加旧版被污染的 offset_x
         try:
             self._offset_x = int(hc.get("taskbar_battery_offset_x", 0) or 0)
         except Exception:
@@ -588,6 +681,19 @@ class TaskbarBatteryBar(QWidget):
         self._sync_timer.stop()
         self.hide()
 
+    def _logical_anchor_rects(
+        self,
+    ) -> Tuple[Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]], bool]:
+        app = QApplication.instance()
+        tb_rect, tray_rect, tb_visible = _win32_taskbar_anchor()
+        if not tb_rect:
+            return None, None, False
+        scr = app.primaryScreen() if app is not None else None
+        dpr = max(1.0, float(scr.devicePixelRatio() if scr is not None else 1.0))
+        tb_log = tuple(int(round(v / dpr)) for v in tb_rect)
+        tr_log = tuple(int(round(v / dpr)) for v in tray_rect) if tray_rect else None
+        return tb_log, tr_log, tb_visible
+
     def _reposition_on_taskbar(self):
         if not self._enabled or not self._rows:
             self.hide()
@@ -595,27 +701,34 @@ class TaskbarBatteryBar(QWidget):
         app = QApplication.instance()
         if app is not None and app.platformName() == "offscreen":
             return
-        tb_rect, tray_rect, tb_visible = _win32_taskbar_anchor()
-        if not tb_rect or not tb_visible or _is_foreground_fullscreen(tb_rect):
+        tb_rect_phys, tray_rect_phys, tb_visible = _win32_taskbar_anchor()
+        if not tb_rect_phys or not tb_visible or _is_foreground_fullscreen(tb_rect_phys):
             if self.isVisible():
                 self.hide()
             return
         scr = app.primaryScreen() if app is not None else None
         dpr = max(1.0, float(scr.devicePixelRatio() if scr is not None else 1.0))
-        tb_l, tb_t, tb_r, tb_b = [int(round(v / dpr)) for v in tb_rect]
+        tb_log = tuple(int(round(v / dpr)) for v in tb_rect_phys)
+        tr_log = tuple(int(round(v / dpr)) for v in tray_rect_phys) if tray_rect_phys else None
+
+        x, new_auto, new_first_ts, _max_safe_right, _tray_valid = _compute_taskbar_bar_x(
+            tb_rect=tb_log,
+            tray_rect=tr_log,
+            bar_w=self.width(),
+            right_margin=self._right_margin,
+            auto_right_margin=self._auto_right_margin,
+            first_valid_tray_ts=self._first_valid_tray_ts,
+        )
+        if x is None:
+            return
+
+        self._last_tb_rect = tb_log
+        self._last_tray_rect = tr_log
+        self._auto_right_margin = new_auto
+        self._first_valid_tray_ts = new_first_ts
+
+        _tb_l, tb_t, _tb_r, tb_b = tb_log
         tb_h = max(32, tb_b - tb_t)
-        if tray_rect:
-            tray_l = int(round(tray_rect[0] / dpr))
-        else:
-            tray_l = tb_r - 140
-        # 防抽搐稳态锚定：默认在托盘区左侧预留 44px 缓冲带给系统临时图标（如语音麦克风/定位），
-        # 托盘临时图标闪现或消失时电量条纹丝不动，彻底杜绝左右抽搐；仅当托盘大幅扩展快撞上时才左移避让。
-        if self._stable_anchor_right is None or self._stable_anchor_right > tb_r:
-            self._stable_anchor_right = tray_l - 44
-        elif tray_l - 8 < self._stable_anchor_right:
-            self._stable_anchor_right = tray_l - 12
-        x = self._stable_anchor_right - self.width() + int(self._offset_x)
-        x = max(tb_l + 8, min(tb_r - self.width() - 8, x))
         y = tb_t + max(2, (tb_h - self.height()) // 2)
         if self.x() != x or self.y() != y:
             self.move(x, y)
@@ -639,7 +752,17 @@ class TaskbarBatteryBar(QWidget):
             self._dragging = True
             self._drag_moved = False
             self._drag_start_x = int(event.globalPosition().x())
-            self._drag_orig_offset = int(self._offset_x)
+            tb_log = self._last_tb_rect
+            tr_log = self._last_tray_rect
+            if tb_log is None or not _is_valid_taskbar_rect(tb_log):
+                tb_log, tr_log, _ = self._logical_anchor_rects()
+            self._drag_tb_rect = tb_log
+            self._drag_tray_rect = tr_log
+            if tb_log is not None and _is_valid_taskbar_rect(tb_log):
+                tb_r = tb_log[2]
+                self._drag_orig_right_margin = max(8, tb_r - (self.x() + self.width()))
+            else:
+                self._drag_orig_right_margin = SAFE_FALLBACK_TRAY_W
             event.accept()
             return
         if event.button() == Qt.MouseButton.RightButton:
@@ -653,8 +776,18 @@ class TaskbarBatteryBar(QWidget):
             dx = int(event.globalPosition().x()) - self._drag_start_x
             if abs(dx) >= 10:
                 self._drag_moved = True
-                self._offset_x = self._drag_orig_offset + dx
-                self._reposition_on_taskbar()
+                tb_log = self._drag_tb_rect if _is_valid_taskbar_rect(self._drag_tb_rect) else self._last_tb_rect
+                tr_log = self._drag_tray_rect if self._drag_tray_rect is not None else self._last_tray_rect
+                if tb_log is not None and _is_valid_taskbar_rect(tb_log):
+                    tb_l, _tb_t, tb_r, _tb_b = tb_log
+                    tray_valid = _is_valid_tray_rect(tb_log, tr_log)
+                    raw_max_safe = (tr_log[0] - 8) if tray_valid else (tb_r - SAFE_FALLBACK_TRAY_W)
+                    max_safe_right = max(tb_l + 8 + self.width(), int(raw_max_safe))
+                    new_margin = self._drag_orig_right_margin - dx
+                    min_margin = max(8, tb_r - max_safe_right)
+                    max_margin = max(min_margin, tb_r - (tb_l + 8 + self.width()))
+                    self._right_margin = max(min_margin, min(max_margin, int(new_margin)))
+                    self._reposition_on_taskbar()
             event.accept()
             return
         # 悬停具体外设段时动态更新完整设备名 Tooltip
@@ -674,8 +807,8 @@ class TaskbarBatteryBar(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
-            if self._drag_moved and not self._locked:
-                self.offset_changed.emit(int(self._offset_x))
+            if self._drag_moved and not self._locked and self._right_margin is not None:
+                self.right_margin_changed.emit(int(self._right_margin))
             else:
                 self._open_picker()
             event.accept()

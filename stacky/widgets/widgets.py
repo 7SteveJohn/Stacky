@@ -36,6 +36,22 @@ from usage_tracker import record_launch
 _FALLBACK_ADMIN_EXES = {"regedit.exe", "taskmgr.exe", "mmc.exe", "dism++.exe"}
 
 
+def _morph_item_key(item: Optional[Dict[str, Any]]) -> str:
+    """生成用于卡片与抽屉共享元素配对的归一化键。"""
+    if not isinstance(item, dict):
+        return ""
+    raw_path = (item.get("path") or "").strip()
+    if raw_path:
+        low = raw_path.lower()
+        if low.startswith(("http://", "https://", "steam://")):
+            return low
+        try:
+            return os.path.normcase(os.path.abspath(raw_path))
+        except Exception:
+            return os.path.normcase(raw_path)
+    return (item.get("name") or "").strip().lower()
+
+
 def _is_drag_cancelled_by_user() -> bool:
     """Return True if an OLE drag ended because the user cancelled via Esc or Right-Click."""
     if sys.platform != "win32" or not hasattr(ctypes, "windll"):
@@ -435,6 +451,7 @@ class AppSlotWidget(QWidget):
         self._scaled_size = -1
         self._cluster_pixmaps = None
         self._cluster_pix_size = -1
+        self._suppress_icon_paint: bool = False
 
         # Dynamic tactile spring scale and squircle ambient glow
         self.scale_factor: float = 1.0
@@ -484,6 +501,100 @@ class AppSlotWidget(QWidget):
     def set_theme(self, theme: str):
         self.theme = theme
         self.update()
+
+    def get_morph_icon_entries(self) -> List[Dict[str, Any]]:
+        """导出当前槽位所有图标（含第 9 格 2x2 聚合槽 4 个迷你图标）的精确局部 QRectF 与复用 QPixmap。"""
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 0.0 or h <= 0.0:
+            return []
+
+        if self.cluster_items:
+            show_label = getattr(self, "display_mode", "classic") != "large_icon" and (h >= 36)
+            base_mini_sz = 17.0 if show_label else 22.0
+            spacing = 2.0
+            grid_span = base_mini_sz * 2.0 + spacing
+            cluster_cx = w / 2.0
+            cluster_cy = (3.5 + grid_span / 2.0) if show_label else (h / 2.0)
+
+            if self._cluster_pixmaps is None:
+                self._cluster_pixmaps = []
+                for c_item in self.cluster_items[:4]:
+                    pix = get_app_icon_pixmap(
+                        c_item.get("path", ""), c_item.get("name", ""),
+                        target_size=128, custom_icon_path=c_item.get("custom_icon", ""))
+                    self._cluster_pixmaps.append(pix if pix and not pix.isNull() else None)
+
+            half_step = (base_mini_sz + spacing) / 2.0
+            cell_centers = [
+                (-half_step, -half_step),
+                (half_step, -half_step),
+                (-half_step, half_step),
+                (half_step, half_step),
+            ]
+            entries: List[Dict[str, Any]] = []
+            for idx, (rcx, rcy) in enumerate(cell_centers[:min(len(self._cluster_pixmaps), len(self.cluster_items))]):
+                sp = self._cluster_pixmaps[idx]
+                c_item = self.cluster_items[idx]
+                if sp is None or sp.isNull():
+                    continue
+                pw, ph = float(sp.width()), float(sp.height())
+                if pw <= 0.0 or ph <= 0.0:
+                    continue
+                ratio = min(base_mini_sz / pw, base_mini_sz / ph)
+                dw, dh = pw * ratio, ph * ratio
+                entries.append({
+                    "key": _morph_item_key(c_item),
+                    "pixmap": sp,
+                    "local_rect": QRectF(
+                        cluster_cx + rcx - dw / 2.0,
+                        cluster_cy + rcy - dh / 2.0,
+                        dw,
+                        dh,
+                    ),
+                    "is_cluster": True,
+                    "cluster_idx": idx,
+                })
+            return entries
+
+        path_str = self.item_data.get("path", "") if self.item_data else ""
+        if not path_str:
+            return []
+
+        name = self.item_data.get("name", "")
+        show_label = getattr(self, "display_mode", "classic") != "large_icon" and (h >= 36) and bool(name)
+        if show_label:
+            base_sz = float(min(self.slot_size * 0.52, self.icon_size * 0.74))
+            base_sz = max(16.0, min(base_sz, w - 6.0))
+            cx = w / 2.0
+            cy = 3.5 + base_sz / 2.0
+        else:
+            base_sz = float(self.icon_size)
+            if getattr(self, "display_mode", "classic") == "large_icon":
+                base_sz = min(float(self.slot_size - 4), float(self.icon_size) * 1.20)
+            base_sz = max(16.0, min(base_sz, w - 2.0))
+            cx = w / 2.0
+            cy = h / 2.0
+
+        if self._cached_pixmap is None or self._cached_pixmap.isNull():
+            custom_icon = self.item_data.get("custom_icon", "")
+            self._cached_pixmap = get_app_icon_pixmap(path_str, name, target_size=128, custom_icon_path=custom_icon)
+        pixmap = self._cached_pixmap
+        if pixmap is None or pixmap.isNull():
+            return []
+        pw, ph = float(pixmap.width()), float(pixmap.height())
+        if pw <= 0.0 or ph <= 0.0:
+            return []
+        ratio = min(base_sz / pw, base_sz / ph)
+        draw_w = pw * ratio
+        draw_h = ph * ratio
+        return [{
+            "key": _morph_item_key(self.item_data),
+            "pixmap": pixmap,
+            "local_rect": QRectF(cx - draw_w / 2.0, cy - draw_h / 2.0, draw_w, draw_h),
+            "is_cluster": False,
+            "cluster_idx": -1,
+        }]
 
     def update_tooltip(self):
         if self.cluster_items:
@@ -577,24 +688,25 @@ class AppSlotWidget(QWidget):
                 (-half_step, half_step),
                 (half_step, half_step),
             ]
-            painter.save()
-            painter.translate(cluster_cx, cluster_cy)
-            painter.scale(self.scale_factor, self.scale_factor)
-            for idx, (rcx, rcy) in enumerate(cell_centers[:len(self._cluster_pixmaps)]):
-                sp = self._cluster_pixmaps[idx]
-                if sp is None or sp.isNull():
-                    continue
-                pw, ph = float(sp.width()), float(sp.height())
-                if pw <= 0 or ph <= 0:
-                    continue
-                ratio = min(base_mini_sz / pw, base_mini_sz / ph)
-                dw, dh = pw * ratio, ph * ratio
-                painter.drawPixmap(
-                    QRectF(rcx - dw / 2.0, rcy - dh / 2.0, dw, dh),
-                    sp,
-                    QRectF(sp.rect()),
-                )
-            painter.restore()
+            if not getattr(self, "_suppress_icon_paint", False):
+                painter.save()
+                painter.translate(cluster_cx, cluster_cy)
+                painter.scale(self.scale_factor, self.scale_factor)
+                for idx, (rcx, rcy) in enumerate(cell_centers[:len(self._cluster_pixmaps)]):
+                    sp = self._cluster_pixmaps[idx]
+                    if sp is None or sp.isNull():
+                        continue
+                    pw, ph = float(sp.width()), float(sp.height())
+                    if pw <= 0 or ph <= 0:
+                        continue
+                    ratio = min(base_mini_sz / pw, base_mini_sz / ph)
+                    dw, dh = pw * ratio, ph * ratio
+                    painter.drawPixmap(
+                        QRectF(rcx - dw / 2.0, rcy - dh / 2.0, dw, dh),
+                        sp,
+                        QRectF(sp.rect()),
+                    )
+                painter.restore()
 
             if show_label:
                 painter.setFont(_ui_font(11, QFont.Weight.DemiBold))
@@ -683,30 +795,31 @@ class AppSlotWidget(QWidget):
                 self._cached_pixmap = get_app_icon_pixmap(path_str, name, target_size=128, custom_icon_path=custom_icon)
             pixmap = self._cached_pixmap
             draw_w = draw_h = base_sz
-            if pixmap and not pixmap.isNull():
-                pw, ph = float(pixmap.width()), float(pixmap.height())
-                if pw > 0 and ph > 0:
-                    ratio = min(base_sz / pw, base_sz / ph)
-                    draw_w = pw * ratio
-                    draw_h = ph * ratio
-                painter.save()
-                painter.translate(cx, cy)
-                painter.scale(self.scale_factor, self.scale_factor)
-                painter.drawPixmap(
-                    QRectF(-draw_w / 2.0, -draw_h / 2.0, draw_w, draw_h),
-                    pixmap,
-                    QRectF(pixmap.rect()),
-                )
-                painter.restore()
+            if not getattr(self, "_suppress_icon_paint", False):
+                if pixmap and not pixmap.isNull():
+                    pw, ph = float(pixmap.width()), float(pixmap.height())
+                    if pw > 0 and ph > 0:
+                        ratio = min(base_sz / pw, base_sz / ph)
+                        draw_w = pw * ratio
+                        draw_h = ph * ratio
+                    painter.save()
+                    painter.translate(cx, cy)
+                    painter.scale(self.scale_factor, self.scale_factor)
+                    painter.drawPixmap(
+                        QRectF(-draw_w / 2.0, -draw_h / 2.0, draw_w, draw_h),
+                        pixmap,
+                        QRectF(pixmap.rect()),
+                    )
+                    painter.restore()
 
-            # Smart Badges: Vector Two-Tone Admin Shield Badge
-            if getattr(self, "show_admin_badge", True) and _is_admin_target(path_str):
-                eff_w = draw_w * self.scale_factor
-                eff_h = draw_h * self.scale_factor
-                shield_sz = 13.0
-                bx = cx + eff_w / 2.0 - shield_sz + 1.5
-                by = cy + eff_h / 2.0 - shield_sz + 1.5
-                _paint_admin_shield(painter, QRectF(bx, by, shield_sz, shield_sz))
+                # Smart Badges: Vector Two-Tone Admin Shield Badge
+                if getattr(self, "show_admin_badge", True) and _is_admin_target(path_str):
+                    eff_w = draw_w * self.scale_factor
+                    eff_h = draw_h * self.scale_factor
+                    shield_sz = 13.0
+                    bx = cx + eff_w / 2.0 - shield_sz + 1.5
+                    by = cy + eff_h / 2.0 - shield_sz + 1.5
+                    _paint_admin_shield(painter, QRectF(bx, by, shield_sz, shield_sz))
 
             # 4. App Name Label underneath the icon
             if show_label and name:
@@ -844,10 +957,14 @@ class AppSlotWidget(QWidget):
             "item_data": self.item_data,
             "drag_token": drag_token
         }
+        from storage_manager import resolve_desktop_ref_target
+        desktop_ref_target = resolve_desktop_ref_target(real_path) if (real_path and os.path.exists(real_path)) else ""
+        external_drag_path = desktop_ref_target or real_path
+
         mime.setData(STACKY_ITEM_MIME, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         mime.setData("application/x-bigfolder-slot", str(self.index).encode("utf-8"))
-        if real_path and os.path.exists(real_path):
-            mime.setUrls([QUrl.fromLocalFile(os.path.abspath(real_path))])
+        if external_drag_path and os.path.exists(external_drag_path):
+            mime.setUrls([QUrl.fromLocalFile(os.path.abspath(external_drag_path))])
         drag.setMimeData(mime)
 
         custom_icon = self.item_data.get("custom_icon", "")
@@ -870,13 +987,23 @@ class AppSlotWidget(QWidget):
         # 少了它会被当成 IgnoreAction，看起来就是「拖过去没反应」。
         drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction)
 
-        consume_cross_folder_drop(drag_token)
+        was_internal = (
+            consume_cross_folder_drop(drag_token)
+            or getattr(win, "_internal_slot_drag_handled", False)
+        )
         if hasattr(win, "_internal_slot_drag_handled"):
             win._internal_slot_drag_handled = False
 
-        # 外部目标已自行处理拖放，这里绝不再搬动源文件：抢在目标读取路径之前
-        # 把文件移回桌面会破坏它的语义，还会凭空多出一个桌面图标。
-        # 「移到桌面」改由右键菜单显式触发。
+        # 若是指向桌面已有原文件的引用 .lnk 且直接拽到桌面（非 Esc 取消、非内部跨分类移动）：
+        # 外部 URL 已传原文件本体避免桌面产生重复 .lnk；此处同步移除文件夹内的冗余引用。
+        if not was_internal and desktop_ref_target and not _is_drag_cancelled_by_user():
+            try:
+                import desktop_layer
+                pt = QCursor.pos()
+                if desktop_layer.is_point_on_desktop_surface(pt.x(), pt.y()):
+                    self.request_move_to_desktop.emit(path)
+            except Exception:
+                pass
 
     def _is_open_target_drag(self, mime_data) -> bool:
         """本槽位是可接管当前拖放的程序目标（普通程序跳过 .lnk/.url，卸载/粉碎工具放行）。"""
@@ -1461,6 +1588,8 @@ class BigFolderCard(QWidget):
         self._current_page: int = 0
         self._total_pages: int = 1
         self.pill_pos: float = 0.0
+        self._suppressed_for_drawer: bool = False
+        self._suppress_bg_paint: bool = False
 
         self._pill_anim = QVariantAnimation(self)
         self._pill_anim.setDuration(200)
@@ -1660,18 +1789,27 @@ class BigFolderCard(QWidget):
             cur_x += w_j + gap
         painter.restore()
 
+    def set_suppressed_for_drawer(self, suppressed: bool):
+        val = bool(suppressed)
+        if getattr(self, "_suppressed_for_drawer", False) != val:
+            self._suppressed_for_drawer = val
+            self.update()
+
     def paintEvent(self, event):
-        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
-        key = (self.width(), self.height(), self.radius, round(self.opacity, 3), self.theme, round(dpr, 3))
-        if getattr(self, "_bg_cache", None) is None or getattr(self, "_bg_key", None) != key:
-            self._render_background(key, dpr=dpr)
+        if getattr(self, "_suppressed_for_drawer", False):
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        if self._bg_cache is not None and not self._bg_cache.isNull():
-            painter.drawPixmap(
-                QRectF(0.0, 0.0, float(self.width()), float(self.height())),
-                self._bg_cache,
-                QRectF(0.0, 0.0, float(self._bg_cache.width()), float(self._bg_cache.height())),
-            )
+        if not getattr(self, "_suppress_bg_paint", False):
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            key = (self.width(), self.height(), self.radius, round(self.opacity, 3), self.theme, round(dpr, 3))
+            if getattr(self, "_bg_cache", None) is None or getattr(self, "_bg_key", None) != key:
+                self._render_background(key, dpr=dpr)
+            if self._bg_cache is not None and not self._bg_cache.isNull():
+                painter.drawPixmap(
+                    QRectF(0.0, 0.0, float(self.width()), float(self.height())),
+                    self._bg_cache,
+                    QRectF(0.0, 0.0, float(self._bg_cache.width()), float(self._bg_cache.height())),
+                )
         self._paint_pagination_dots(painter)
         painter.end()

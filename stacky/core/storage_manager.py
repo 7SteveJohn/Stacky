@@ -326,6 +326,23 @@ _DEAD_SHORTCUT_IGNORED_HOSTS = {
 }
 
 
+def resolve_desktop_ref_target(lnk_path: str) -> str:
+    """若 lnk_path 是指向桌面已有原文件的引用 .lnk，返回原文件真实路径；否则返回 ''。"""
+    if not lnk_path or not lnk_path.lower().endswith(".lnk") or not os.path.isfile(lnk_path):
+        return ""
+    desktop_dir = get_desktop_dir()
+    if not desktop_dir:
+        return ""
+    raw_target = _get_lnk_raw_target(lnk_path)
+    if (
+        raw_target
+        and os.path.exists(raw_target)
+        and normalize_fs_path(os.path.dirname(raw_target)) == normalize_fs_path(desktop_dir)
+    ):
+        return raw_target
+    return ""
+
+
 def _get_lnk_raw_target(lnk_path: str) -> str:
     """仅读取 .lnk 快捷方式的原始 TargetPath（不含启动参数，不回退到自身路径）。"""
     if not lnk_path or not lnk_path.lower().endswith(".lnk") or not os.path.isfile(lnk_path):
@@ -1437,7 +1454,8 @@ class ManagedStorageEngine(QObject):
                         dest_lnk = os.path.join(desktop_dir, f"{raw_name} ({counter}).lnk")
                         counter += 1
 
-                icon_loc = f"{src_abs},0" if os.path.exists(src_abs) else ""
+                from icon_utils import resolve_icon_location_for_path
+                icon_loc = resolve_icon_location_for_path(src_abs) if os.path.exists(src_abs) else ""
                 created = create_shortcut_file(
                     target_path=src_abs,
                     output_lnk_path=dest_lnk,
@@ -1465,6 +1483,27 @@ class ManagedStorageEngine(QObject):
 
         name_part, ext_part = os.path.splitext(base_name)
         is_shortcut = ext_part.lower() in (".lnk", ".url")
+
+        # 若托管目录中的 .lnk 仅是指向桌面已有原文件（如默认 copy 模式拖入的图片/文档）的引用快捷方式，
+        # 移除该引用 .lnk 即可，绝不再往桌面搬出一份重复且易显白纸的快捷方式。
+        if ext_part.lower() == ".lnk":
+            raw_target = resolve_desktop_ref_target(item_path)
+            if raw_target:
+                try:
+                    os.remove(item_path)
+                    _invalidate_shortcut_icon_cache(item_path)
+                    parent_folder_name = os.path.basename(os.path.dirname(item_path))
+                    self.sync_folder_from_storage(parent_folder_name, force=True)
+                    notify_shell_change(item_path)
+                    self.operation_message.emit(
+                        f"原文件已在桌面，已移除快捷引用【{os.path.basename(raw_target)}】",
+                        False,
+                    )
+                    return raw_target
+                except Exception as e:
+                    self.operation_message.emit(f"移除桌面引用失败: {e}", True)
+                    return None
+
         dest = os.path.join(desktop_dir, base_name)
         overwrite_existing_shortcut = False
 
@@ -1589,6 +1628,19 @@ class ManagedStorageEngine(QObject):
                     continue
 
                 base_name = os.path.basename(src_file)
+                # 解散文件夹时，若托管 .lnk 指向的原文件已存在于桌面，直接清除冗余引用快捷方式
+                if base_name.lower().endswith(".lnk"):
+                    raw_target = resolve_desktop_ref_target(src_file)
+                    if raw_target:
+                        try:
+                            os.remove(src_file)
+                            _invalidate_shortcut_icon_cache(src_file)
+                            restored_count += 1
+                            notify_shell_change(src_file)
+                            continue
+                        except Exception as e:
+                            print(f"Error removing redundant desktop ref {src_file}:", e)
+                            continue
                 dest = os.path.join(desktop_dir, base_name)
                 if os.path.exists(dest):
                     name_part, ext_part = os.path.splitext(base_name)

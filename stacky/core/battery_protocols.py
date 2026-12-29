@@ -997,8 +997,7 @@ PROTOCOL_PROVIDERS: List[Callable[[], List[Dict]]] = [
 ]
 
 SUPPORTED_PROTOCOLS_HINT = (
-    "支持：全品牌标准蓝牙外设 · 罗技 2.4G (HID++) · "
-    "Akko / ATK / VXE / VGN / 迈从 / 猛犸等 2.4G 外设"
+    "支持：标准蓝牙外设及部分 2.4G 外设（罗技 HID++ 等）"
 )
 
 

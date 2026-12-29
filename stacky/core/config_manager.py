@@ -102,12 +102,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "dock_inset_cap": 72,                 # 悬浮栏可见条的保守高度上限（透明预留区不算）
     "home_cards": {                       # 桌面智能建议堆叠卡（此刻建议 ⇄ 外设电量）与可选独立电量卡
         "enabled": True,
+        "open_mode": "double",            # 推荐卡片应用打开方式："double" | "single"
         "suggest_slots": 8,
         "battery_low": 20,
         "standalone_battery": False,      # 默认合入建议卡第 2 页，按需可拆分独立电量卡
         "taskbar_battery_enabled": True,  # 在 Windows 任务栏托盘区左侧显示极简外设电量条
         "taskbar_battery_keys": [],       # 勾选固定显示的外设 key 列表（空表示默认展示全部在线外设）
-        "taskbar_battery_offset_x": 0,    # 任务栏电量条水平微调偏移量
+        "taskbar_battery_right_margin": None,  # 右边缘距任务栏右缘的逻辑像素距离（None 表示自动安全停靠）
+        "taskbar_battery_offset_x": 0,    # 任务栏电量条水平微调偏移量（兼容旧配置读取）
         "locked": False,
         "suggest_pos": None,              # 用户拖动后写入，画布基准坐标
         "battery_pos": None,
@@ -176,6 +178,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "hide_in_fullscreen": True
     },
     "double_click_desktop_hide": True,
+    "update_settings": {
+        "auto_check": True,
+        "check_interval_hours": 24,
+        "last_check_ts": 0.0,
+        "ignored_version": "",
+        "notified_version": "",
+    },
     "instances": [],
     "folders": [
         {
@@ -788,7 +797,8 @@ class ConfigManager:
             self.save()
 
     def get_home_cards_config(self) -> Dict[str, Any]:
-        default_cfg = {"enabled": True, "suggest_slots": 8, "battery_low": 20,
+        default_cfg = {"enabled": True, "open_mode": "double",
+                       "suggest_slots": 8, "battery_low": 20,
                        "standalone_battery": False,
                        "suggest_pos": None, "battery_pos": None,
                        "suggest_size": None, "battery_size": None}
@@ -803,6 +813,21 @@ class ConfigManager:
         self.data["home_cards"] = cfg
         if auto_save:
             self.save()
+
+    def get_home_cards_open_mode(self) -> str:
+        raw = self.get_home_cards_config().get("open_mode", "double")
+        mode = raw.strip().lower() if isinstance(raw, str) else ""
+        return mode if mode in ("double", "single") else "double"
+
+    def set_home_cards_open_mode(self, mode: str, auto_save: bool = True):
+        raw = mode.strip().lower() if isinstance(mode, str) else ""
+        normalized = raw if raw in ("double", "single") else "double"
+        cfg = self.get_home_cards_config()
+        cfg["open_mode"] = normalized
+        self.set_home_cards_config(cfg, auto_save=auto_save)
+
+    def resolve_home_cards_open_mode(self) -> str:
+        return self.get_home_cards_open_mode()
 
     def get_everything_config(self) -> Dict[str, Any]:
         default_cfg = {"enabled": True, "x": 300, "y": 180, "size": "2x2", "locked": False}
@@ -921,6 +946,43 @@ class ConfigManager:
 
     def set_post_launch_action(self, action: str, auto_save: bool = True):
         self.data["post_launch_action"] = action
+        if auto_save:
+            self.save()
+
+    # --- In-App Update Settings ---
+
+    def get_update_settings(self) -> Dict[str, Any]:
+        default_cfg = {
+            "auto_check": True,
+            "check_interval_hours": 24,
+            "last_check_ts": 0.0,
+            "ignored_version": "",
+            "notified_version": "",
+        }
+        raw = self.data.get("update_settings")
+        if isinstance(raw, dict):
+            merged = dict(default_cfg)
+            merged.update(raw)
+        else:
+            merged = dict(default_cfg)
+        merged["auto_check"] = bool(merged.get("auto_check", True))
+        try:
+            merged["check_interval_hours"] = max(1, int(merged.get("check_interval_hours", 24) or 24))
+        except Exception:
+            merged["check_interval_hours"] = 24
+        try:
+            merged["last_check_ts"] = float(merged.get("last_check_ts", 0.0) or 0.0)
+        except Exception:
+            merged["last_check_ts"] = 0.0
+        merged["ignored_version"] = str(merged.get("ignored_version") or "").strip()
+        merged["notified_version"] = str(merged.get("notified_version") or "").strip()
+        return merged
+
+    def set_update_settings(self, cfg: Dict[str, Any], auto_save: bool = True):
+        cur = self.get_update_settings()
+        if isinstance(cfg, dict):
+            cur.update(cfg)
+        self.data["update_settings"] = cur
         if auto_save:
             self.save()
 

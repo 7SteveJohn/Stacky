@@ -131,7 +131,7 @@ class GlassPanel(QWidget):
 
 
 class _AppButton(QToolButton):
-    """真实应用图标 + 名称；跟随全局双击/单击打开方式，右键可排除推荐。"""
+    """真实应用图标 + 名称；按推荐卡片独立的双击/单击设置启动，右键可排除推荐。"""
 
     def __init__(self, parent, on_dismiss=None, open_mode: str = "single",
                  get_open_mode=None):
@@ -584,14 +584,20 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         self.update()
 
     def _get_open_mode(self) -> str:
-        if self.config_manager is not None and hasattr(self.config_manager, "get_open_mode_for_card"):
-            try:
-                mode = self.config_manager.get_open_mode_for_card()
-                if mode in ("single", "double"):
-                    return mode
-            except Exception:
-                pass
+        if self.config_manager is not None:
+            for getter_name in ("get_home_cards_open_mode", "resolve_home_cards_open_mode"):
+                if hasattr(self.config_manager, getter_name):
+                    try:
+                        mode = getattr(self.config_manager, getter_name)()
+                        if mode in ("single", "double"):
+                            return mode
+                    except Exception:
+                        pass
         return "double"
+
+    def _set_home_cards_open_mode(self, mode: str):
+        if self.config_manager is not None and hasattr(self.config_manager, "set_home_cards_open_mode"):
+            self.config_manager.set_home_cards_open_mode(mode)
 
     def _set_open_app_mode(self, mode: str):
         if self.config_manager is not None and hasattr(self.config_manager, "set_open_app_mode"):
@@ -618,16 +624,19 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
         act_bat = menu.addAction("立即刷新电量")
 
         open_mode_actions = {}
-        if self.config_manager is not None and hasattr(self.config_manager, "get_open_app_mode"):
+        if (
+            self.config_manager is not None
+            and hasattr(self.config_manager, "get_home_cards_open_mode")
+            and hasattr(self.config_manager, "set_home_cards_open_mode")
+        ):
             open_mode_menu = menu.addMenu("打开方式")
             open_mode_menu.setStyleSheet(menu.styleSheet())
-            curr_open_mode = self.config_manager.get_open_app_mode()
+            curr_hc_mode = self.config_manager.get_home_cards_open_mode()
             for m_k, m_name in (
-                ("double", "双击打开（推荐）"),
-                ("hybrid", "双层模式（卡片单击 · 抽屉双击）"),
+                ("double", "双击打开"),
                 ("single", "单击打开"),
             ):
-                prefix = "● " if curr_open_mode == m_k else "○ "
+                prefix = "● " if curr_hc_mode == m_k else "○ "
                 act_m = open_mode_menu.addAction(f"{prefix}{m_name}")
                 open_mode_actions[act_m] = m_k
 
@@ -646,7 +655,7 @@ class SceneSuggestionCard(BaseDesktopWidgetWindow):
             elif act is act_bat and self.manager is not None:
                 self.manager._refresh_battery()
             elif act in open_mode_actions:
-                self._set_open_app_mode(open_mode_actions[act])
+                self._set_home_cards_open_mode(open_mode_actions[act])
             elif act_split is not None and act is act_split and self.manager is not None:
                 self.manager.set_standalone_battery_enabled(act_split.isChecked())
 

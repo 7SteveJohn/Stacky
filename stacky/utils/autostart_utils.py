@@ -73,8 +73,20 @@ def _is_source_python_launch_cmd(cmd: str) -> bool:
         return False
     return any(os.path.basename(tok).lower() == "main.py" for tok in tokens[1:])
 
+def _is_legacy_exe_launch_cmd(cmd: str) -> bool:
+    """判断自启命令是否仍指向旧版主程序 BigFolderLauncher.exe。"""
+    if not cmd or not isinstance(cmd, str):
+        return False
+    try:
+        tokens = [t.strip('"').strip("'") for t in shlex.split(cmd, posix=False) if t.strip()]
+    except Exception:
+        tokens = [t.strip('"').strip("'") for t in cmd.split() if t.strip()]
+    if not tokens:
+        return False
+    return os.path.basename(tokens[0]).lower() == "bigfolderlauncher.exe"
+
 def heal_autostart_if_enabled() -> bool:
-    """打包版启动自愈：若已开启自启但注册表仍指向源码 python ... main.py，则自动纠正为当前打包版。"""
+    """打包版启动自愈：若已开启自启但注册表仍指向源码 python ... main.py 或旧版 BigFolderLauncher.exe，则自动迁移为当前打包版。"""
     if not getattr(sys, "frozen", False):
         return False
     try:
@@ -88,10 +100,18 @@ def heal_autostart_if_enabled() -> bool:
                 cur_val, _ = winreg.QueryValueEx(key, APP_NAME)
             except FileNotFoundError:
                 return False
-            if not cur_val or not _is_source_python_launch_cmd(str(cur_val)):
+            if not cur_val:
+                return False
+            cur_str = str(cur_val)
+            is_src_py = _is_source_python_launch_cmd(cur_str)
+            is_legacy_exe = (
+                _is_legacy_exe_launch_cmd(cur_str)
+                and os.path.basename(sys.executable).lower() != "bigfolderlauncher.exe"
+            )
+            if not (is_src_py or is_legacy_exe):
                 return False
             expected = get_launch_command()
-            if str(cur_val).strip() == expected.strip():
+            if cur_str.strip() == expected.strip():
                 return False
             winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, expected)
             return True

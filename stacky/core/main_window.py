@@ -9,7 +9,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Qt, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Signal, QEvent, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import (
-    QPainter, QPainterPath, QColor, QFont, QFontMetrics, QPen, QCursor, QAction, QActionGroup, QIcon, QPixmap
+    QPainter, QPainterPath, QColor, QFont, QFontMetrics, QPen, QCursor, QAction, QActionGroup, QIcon, QPixmap, QRegion
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGridLayout, QLabel, QMenu,
@@ -23,7 +23,8 @@ from acrylic_utils import apply_blur, remove_blur
 from widgets import BigFolderCard, FolderTitleLabel, AppSlotWidget
 from icon_utils import (
     create_squircle_path, parse_dropped_mime_data, is_drop_acceptable,
-    is_internal_item_drag, mark_cross_folder_drop, STACKY_ITEM_MIME
+    is_internal_item_drag, mark_cross_folder_drop, STACKY_ITEM_MIME,
+    prewarm_icons_batch
 )
 from web_dialog import AddWebBookmarkDialog
 from folder_drawer import ExpandedFolderDrawer
@@ -227,83 +228,217 @@ class ToastWidget(QWidget):
 
 
 class _PageTurnOverlay(QWidget):
-    """Lightweight 150ms OutCubic cross-fade + ±12px horizontal slide micro-transition overlay."""
+    """Lightweight 180ms adaptive high-refresh dual-page slide + micro-scale overlay."""
+    _DURATION_MS = 180
+
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         if parent is None:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._old_pm: Optional[QPixmap] = None
+        self._new_pm: Optional[QPixmap] = None
         self._direction: int = 1
         self._progress: float = 0.0
+        self._duration_ms: int = self._DURATION_MS
+        self._on_finished_cb = None
+        self._anim_running: bool = False
+        self._anim_start_perf: float = 0.0
+        # Metadata-only animation object kept for contract introspection; driven by PreciseTimer.
         self.anim = QVariantAnimation(self)
-        self.anim.setDuration(150)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.anim.valueChanged.connect(self._on_tick)
-        self.anim.finished.connect(self._on_finished)
+        self.anim.setDuration(self._duration_ms)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frame_timer.timeout.connect(self._on_frame_tick)
+        self._done_timer = QTimer(self)
+        self._done_timer.setSingleShot(True)
+        self._done_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._done_timer.timeout.connect(self.stop_and_hide)
         self.hide()
 
-    def start_transition(self, old_pm: QPixmap, direction: int):
-        if old_pm is None or old_pm.isNull() or self.parentWidget() is None:
+    def _frame_interval_ms(self) -> int:
+        rate = 60.0
+        parent = self.parentWidget()
+        screen = None
+        if parent is not None:
+            try:
+                screen = parent.screen()
+            except Exception:
+                screen = None
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is not None:
+            try:
+                r = float(screen.refreshRate() or 60.0)
+                if r > 1.0:
+                    rate = r
+            except Exception:
+                pass
+        if rate >= 140.0:
+            return 6
+        if rate >= 90.0:
+            return 8
+        return 14
+
+    def capture_transparent_frame(self) -> Optional[QPixmap]:
+        """Renders current transition layers directly into a transparent DPR-aligned pixmap."""
+        parent = self.parentWidget()
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 1.0 or h <= 1.0:
+            return None
+        dpr = max(1.0, float((parent.devicePixelRatioF() if parent is not None else self.devicePixelRatioF()) or 1.0))
+        phys_w = max(1, int(round(w * dpr)))
+        phys_h = max(1, int(round(h * dpr)))
+        pm = QPixmap(phys_w, phys_h)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        try:
+            self._paint_transition_layers(p, w, h)
+        finally:
+            p.end()
+        return pm if not pm.isNull() else None
+
+    def start_transition(
+        self,
+        old_pm: Optional[QPixmap],
+        new_pm: Optional[QPixmap] = None,
+        direction: int = 1,
+        on_finished=None,
+    ):
+        has_old = old_pm is not None and not old_pm.isNull()
+        has_new = new_pm is not None and not new_pm.isNull()
+        if (not has_old and not has_new) or self.parentWidget() is None:
+            self._on_finished_cb = on_finished
             self.stop_and_hide()
             return
+        self._frame_timer.stop()
+        self._done_timer.stop()
         self.anim.stop()
-        self._old_pm = old_pm
+        self._old_pm = old_pm if has_old else None
+        self._new_pm = new_pm if has_new else None
         self._direction = 1 if direction >= 0 else -1
         self._progress = 0.0
+        self._duration_ms = self._DURATION_MS
+        self._on_finished_cb = on_finished
+        self.anim.setDuration(self._duration_ms)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutQuart)
         self.setGeometry(self.parentWidget().rect())
         self.show()
         self.raise_()
-        self.anim.setStartValue(0.0)
-        self.anim.setEndValue(1.0)
-        self.anim.setDuration(150)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.anim.start()
+        self._anim_running = True
+        self._anim_start_perf = time.perf_counter()
+        self._frame_timer.setInterval(self._frame_interval_ms())
+        self._frame_timer.start()
+        self._done_timer.start(self._duration_ms)
+        self.update()
 
-    def stop_and_hide(self):
+    def stop_and_hide(self, invoke_callback: bool = True):
+        self._frame_timer.stop()
+        self._done_timer.stop()
+        self._anim_running = False
         self.anim.stop()
+        cb = self._on_finished_cb
+        self._on_finished_cb = None
         self._old_pm = None
+        self._new_pm = None
+        self._progress = 0.0
         self.hide()
+        if invoke_callback and cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
-    def _on_tick(self, val):
-        self._progress = float(val)
-        if self._progress >= 0.995:
+    def _on_frame_tick(self):
+        if not self._anim_running:
+            self._frame_timer.stop()
+            return
+        elapsed_ms = (time.perf_counter() - self._anim_start_perf) * 1000.0
+        p = min(1.0, max(0.0, elapsed_ms / max(1.0, float(self._duration_ms))))
+        self._progress = p
+        if p >= 0.995:
             self.stop_and_hide()
             return
         self.update()
 
-    def _on_finished(self):
-        self._old_pm = None
-        self.hide()
+    def _paint_transition_layers(self, p: QPainter, w: float, h: float) -> bool:
+        """Draws transparent old/new icon layers; returns False if pixmap size mismatched."""
+        if w <= 1.0 or h <= 1.0:
+            return True
+        old_pm = self._old_pm if (self._old_pm is not None and not self._old_pm.isNull()) else None
+        new_pm = self._new_pm if (self._new_pm is not None and not self._new_pm.isNull()) else None
+        if old_pm is None and new_pm is None:
+            return True
+        for pm in (old_pm, new_pm):
+            if pm is None:
+                continue
+            pm_logical = pm.deviceIndependentSize()
+            if (
+                pm_logical.width() <= 1.0
+                or pm_logical.height() <= 1.0
+                or abs(w - float(pm_logical.width())) > 2.0
+                or abs(h - float(pm_logical.height())) > 2.0
+            ):
+                return False
+
+        prog = max(0.0, min(1.0, float(self._progress)))
+        e = 1.0 - (1.0 - prog) ** 4  # OutQuart
+        slide_dist = min(46.0, max(24.0, w * 0.22))
+
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        parent = self.parentWidget()
+        radius = float(getattr(parent, "radius", 26))
+        if w > 2.0 and h > 2.0:
+            p.setClipPath(create_squircle_path(QRectF(1.0, 1.0, w - 2.0, h - 2.0), radius))
+
+        if old_pm is not None:
+            old_alpha = max(0.0, min(1.0, 1.0 - e * 1.15))
+            if old_alpha > 0.01:
+                pm_sz = old_pm.deviceIndependentSize()
+                pm_w, pm_h = float(pm_sz.width()), float(pm_sz.height())
+                old_scale = 1.0 - 0.05 * e
+                old_dx = -self._direction * slide_dist * e
+                p.save()
+                p.setOpacity(old_alpha)
+                p.translate(w / 2.0 + old_dx, h / 2.0)
+                p.scale(old_scale, old_scale)
+                p.drawPixmap(QRectF(-pm_w / 2.0, -pm_h / 2.0, pm_w, pm_h), old_pm, QRectF(old_pm.rect()))
+                p.restore()
+
+        if new_pm is not None:
+            new_alpha = max(0.0, min(1.0, e * 1.15))
+            if new_alpha > 0.01:
+                pm_sz = new_pm.deviceIndependentSize()
+                pm_w, pm_h = float(pm_sz.width()), float(pm_sz.height())
+                new_scale = 0.95 + 0.05 * e
+                new_dx = self._direction * slide_dist * (1.0 - e)
+                p.save()
+                p.setOpacity(new_alpha)
+                p.translate(w / 2.0 + new_dx, h / 2.0)
+                p.scale(new_scale, new_scale)
+                p.drawPixmap(QRectF(-pm_w / 2.0, -pm_h / 2.0, pm_w, pm_h), new_pm, QRectF(new_pm.rect()))
+                p.restore()
+        return True
 
     def paintEvent(self, event):
-        if self._old_pm is None or self._old_pm.isNull():
-            return
-        alpha = max(0.0, min(1.0, 1.0 - self._progress))
-        if alpha <= 0.01:
-            return
-        pm_logical = self._old_pm.deviceIndependentSize()
-        pm_w = float(pm_logical.width())
-        pm_h = float(pm_logical.height())
-        if pm_w <= 1.0 or pm_h <= 1.0:
+        if (
+            (self._old_pm is None or self._old_pm.isNull())
+            and (self._new_pm is None or self._new_pm.isNull())
+        ):
             return
         w, h = float(self.width()), float(self.height())
-        if abs(w - pm_w) > 2.0 or abs(h - pm_h) > 2.0:
-            self.stop_and_hide()
-            return
         p = QPainter(self)
+        ok = True
         try:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            parent = self.parentWidget()
-            radius = float(getattr(parent, "radius", 26))
-            if w > 2.0 and h > 2.0:
-                p.setClipPath(create_squircle_path(QRectF(1.0, 1.0, w - 2.0, h - 2.0), radius))
-            dx = -12.0 * self._direction * self._progress
-            p.setOpacity(alpha)
-            p.drawPixmap(QRectF(dx, 0.0, pm_w, pm_h), self._old_pm, QRectF(self._old_pm.rect()))
+            ok = self._paint_transition_layers(p, w, h)
         finally:
             p.end()
+        if not ok:
+            self.stop_and_hide()
 
 
 class BigFolderWindow(QWidget):
@@ -372,6 +507,14 @@ class BigFolderWindow(QWidget):
         self.current_drawer: Optional[ExpandedFolderDrawer] = None
         self.is_summoned_front: bool = False
         self._summon_saved_pos: Optional[QPoint] = None
+        self._hidden_for_drawer: bool = False
+        self._last_drawer_open_ts: float = 0.0
+        self._adj_prewarm_queued: bool = False
+        self._destroyed: bool = False
+        self._adj_prewarm_timer = QTimer(self)
+        self._adj_prewarm_timer.setSingleShot(True)
+        self._adj_prewarm_timer.setInterval(40)
+        self._adj_prewarm_timer.timeout.connect(self._run_adjacent_page_prewarm)
 
         self.init_window_flags()
         self.init_ui()
@@ -474,7 +617,7 @@ class BigFolderWindow(QWidget):
         self.title_label.setSizePolicy(_tl_sp)
         self.title_label.set_layout_scale(s)
         self.title_label.setToolTip("点击展开 · 右键切换分类")
-        self.title_label.request_click.connect(self.open_expanded_drawer)
+        self.title_label.request_click.connect(lambda _pos=None: self.open_expanded_drawer(show_search=False))
         self.title_label.request_open_drawer.connect(self.open_expanded_drawer)
         self.title_label.request_menu.connect(self.show_folder_switch_menu)
 
@@ -586,6 +729,9 @@ class BigFolderWindow(QWidget):
         return name
 
     def update_title_visibility(self):
+        if getattr(self, "_hidden_for_drawer", False):
+            self.title_label.setVisible(False)
+            return
         mode = self.config_manager.get("show_title", "always")
         if mode == "hide":
             self.title_label.setVisible(False)
@@ -594,7 +740,7 @@ class BigFolderWindow(QWidget):
         else:
             self.title_label.setVisible(True)
 
-    def rebuild_grid(self):
+    def rebuild_grid(self, preserve_window_size: bool = False):
         for slot in self.slot_widgets:
             self.card_layout.removeWidget(slot)
             slot.hide()
@@ -712,8 +858,10 @@ class BigFolderWindow(QWidget):
                 slot.item_launched.connect(self.on_slot_app_launched)
 
             self.card_layout.addWidget(slot, r, c)
-            if self.card.isVisible():
+            if self.card.isVisible() and not getattr(self, "_hidden_for_drawer", False):
                 slot.show()
+            else:
+                slot.hide()
             self.slot_widgets.append(slot)
 
         if not items:
@@ -729,8 +877,10 @@ class BigFolderWindow(QWidget):
                 f"color: {hint_color}; font-size: 12px; background: transparent;"
             )
             self.card_layout.addWidget(hint, 0, 0, max(1, rows), max(1, cols))
-            if self.card.isVisible():
+            if self.card.isVisible() and not getattr(self, "_hidden_for_drawer", False):
                 hint.show()
+            else:
+                hint.hide()
             self._empty_hint = hint
 
         if saved_size:
@@ -744,17 +894,160 @@ class BigFolderWindow(QWidget):
         extra_w, extra_h = max(0, card_w - used_w), max(0, card_h - used_h)
         ml, mt = extra_w // 2, extra_h // 2
         self.card_layout.setContentsMargins(ml, mt, extra_w - ml, extra_h - mt)
+        target_size = QSize(card_w, card_h)
+        same_size = (self.card.size() == target_size)
         overlay = getattr(self, "_page_turn_overlay", None)
-        if overlay is not None and self.card.size() != QSize(card_w, card_h):
+        if overlay is not None and not same_size:
             overlay.stop_and_hide()
-        self.card.setFixedSize(card_w, card_h)
+        if not (preserve_window_size and same_size):
+            self.card.setFixedSize(card_w, card_h)
         self.card_layout.activate()
         if hasattr(self, "toast") and self.toast is not None:
             if self.toast.isVisible():
                 self.toast._layout_pill()
             self.toast.raise_()
 
-        self.adjustSize()
+        if not (preserve_window_size and same_size):
+            self.adjustSize()
+
+        if state["pages"] > 1 and not getattr(self, "_hidden_for_drawer", False):
+            self._prewarm_adjacent_pages()
+
+    def _prewarm_adjacent_pages(self):
+        if getattr(self, "_adj_prewarm_queued", False) or getattr(self, "_destroyed", False):
+            return
+        if getattr(self, "_hidden_for_drawer", False):
+            return
+        timer = getattr(self, "_adj_prewarm_timer", None)
+        if timer is None:
+            return
+        self._adj_prewarm_queued = True
+        timer.start(40)
+
+    def _run_adjacent_page_prewarm(self):
+        self._adj_prewarm_queued = False
+        if getattr(self, "_destroyed", False) or getattr(self, "_hidden_for_drawer", False):
+            return
+        # 避让正在进行的翻页动画或抽屉展开/收起，避免同步解码磁盘图标抢占主线程掉帧
+        overlay = getattr(self, "_page_turn_overlay", None)
+        drawer = getattr(self, "current_drawer", None)
+        if (
+            (overlay is not None and getattr(overlay, "_anim_running", False))
+            or (drawer is not None and getattr(drawer, "_anim_running", False))
+            or self.is_drawer_open()
+        ):
+            timer = getattr(self, "_adj_prewarm_timer", None)
+            if timer is not None:
+                self._adj_prewarm_queued = True
+                timer.start(200)
+            return
+        try:
+            state = self.get_layout_state()
+        except Exception:
+            return
+        pages = state["pages"]
+        if pages <= 1:
+            return
+        page = state["page"]
+        slots = state["slots"]
+        items = state["items"]
+        batch = []
+        seen = set()
+        for adj_page in (page + 1, page - 1):
+            if 0 <= adj_page < pages:
+                start_i = adj_page * slots
+                end_i = start_i + slots
+                for it in items[start_i:end_i]:
+                    if not isinstance(it, dict):
+                        continue
+                    p = it.get("path", "")
+                    n = it.get("name", "")
+                    c = it.get("custom_icon", "")
+                    if not (p or n):
+                        continue
+                    sig = (p, n, c)
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    batch.append(it)
+                    if len(batch) >= 18:
+                        break
+            if len(batch) >= 18:
+                break
+        if batch:
+            try:
+                prewarm_icons_batch(batch, 128)
+            except Exception:
+                pass
+
+    def _capture_card_icons_snapshot(self) -> Optional[QPixmap]:
+        """Captures only slot icons/labels over a 100% transparent DPR-aligned pixmap (no glass plate)."""
+        card = getattr(self, "card", None)
+        if card is None or card.width() <= 0 or card.height() <= 0:
+            return None
+        toast = getattr(self, "toast", None)
+        overlay = getattr(self, "_page_turn_overlay", None)
+        toast_was_visible = False
+        overlay_was_visible = False
+        prev_suppress = bool(getattr(card, "_suppress_bg_paint", False))
+        try:
+            card._suppress_bg_paint = True
+            if toast is not None and toast.isVisible():
+                toast_was_visible = True
+                toast.hide()
+            if overlay is not None and overlay.isVisible():
+                overlay_was_visible = True
+                overlay.hide()
+            dpr = max(1.0, float(card.devicePixelRatioF() or 1.0))
+            phys_w = max(1, int(round(card.width() * dpr)))
+            phys_h = max(1, int(round(card.height() * dpr)))
+            pm = QPixmap(phys_w, phys_h)
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            card.render(pm, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+            return pm if not pm.isNull() else None
+        except Exception:
+            return None
+        finally:
+            card._suppress_bg_paint = prev_suppress
+            if overlay_was_visible and overlay is not None:
+                try:
+                    overlay.show()
+                    overlay.raise_()
+                except Exception:
+                    pass
+            if toast_was_visible and toast is not None:
+                try:
+                    toast.setVisible(True)
+                    toast.raise_()
+                except Exception:
+                    pass
+
+    def _restore_slots_after_page_turn(self):
+        if getattr(self, "_hidden_for_drawer", False) or getattr(self, "_destroyed", False):
+            return
+        for slot in getattr(self, "slot_widgets", []):
+            try:
+                slot.setVisible(True)
+            except Exception:
+                pass
+        hint = getattr(self, "_empty_hint", None)
+        if hint is not None:
+            try:
+                hint.setVisible(True)
+            except Exception:
+                pass
+        card = getattr(self, "card", None)
+        if card is not None:
+            try:
+                card.update()
+            except Exception:
+                pass
+        try:
+            if self.get_layout_state()["pages"] > 1:
+                self._prewarm_adjacent_pages()
+        except Exception:
+            pass
 
     def _schedule_rebuild(self):
         if getattr(self, "_rebuild_scheduled", False):
@@ -783,26 +1076,52 @@ class BigFolderWindow(QWidget):
         else:
             return
 
+        card_visible = (
+            hasattr(self, "card")
+            and self.card is not None
+            and self.card.isVisible()
+            and not getattr(self, "_hidden_for_drawer", False)
+        )
         overlay = getattr(self, "_page_turn_overlay", None)
-        if overlay is not None:
-            overlay.stop_and_hide()
-
         old_pm = None
-        if hasattr(self, "card") and self.card is not None and self.card.isVisible():
-            try:
-                old_pm = self.card.grab()
-            except Exception:
-                old_pm = None
+        if card_visible:
+            if overlay is not None and overlay.isVisible() and getattr(overlay, "_anim_running", False):
+                old_pm = overlay.capture_transparent_frame()
+                # 必须立即隐藏并释放旧叠层引用，防止后续 DrawChildren 抓入旧残影或在抓帧失败时永久盖住卡片
+                overlay.stop_and_hide(invoke_callback=False)
+            else:
+                if overlay is not None:
+                    overlay.stop_and_hide()
+                old_pm = self._capture_card_icons_snapshot()
+        elif overlay is not None:
+            overlay.stop_and_hide()
 
         self.active_page += direction
         self._rebuild_scheduled = False
-        self.rebuild_grid()
+        self.rebuild_grid(preserve_window_size=True)
 
-        if old_pm is not None and not old_pm.isNull() and self.card.isVisible():
+        if old_pm is not None and not old_pm.isNull() and card_visible:
+            new_pm = self._capture_card_icons_snapshot()
+            for slot in getattr(self, "slot_widgets", []):
+                try:
+                    slot.hide()
+                except Exception:
+                    pass
+            hint = getattr(self, "_empty_hint", None)
+            if hint is not None:
+                try:
+                    hint.hide()
+                except Exception:
+                    pass
             if overlay is None:
                 overlay = _PageTurnOverlay(self.card)
                 self._page_turn_overlay = overlay
-            overlay.start_transition(old_pm, direction)
+            overlay.start_transition(
+                old_pm,
+                new_pm,
+                direction,
+                on_finished=self._restore_slots_after_page_turn,
+            )
             if hasattr(self, "toast") and self.toast.isVisible():
                 self.toast.raise_()
 
@@ -948,6 +1267,39 @@ class BigFolderWindow(QWidget):
             if message:
                 self.toast.show_message(message)
 
+    def _set_hidden_for_drawer(self, hidden: bool):
+        """受控隐藏/恢复桌面卡片绘制体与槽位，杜绝 QGraphicsOpacityEffect 残留隐形。"""
+        hidden = bool(hidden)
+        self._hidden_for_drawer = hidden
+        card = getattr(self, "card", None)
+        if card is not None:
+            if card.graphicsEffect() is not None:
+                card.setGraphicsEffect(None)
+            if hasattr(card, "set_suppressed_for_drawer"):
+                card.set_suppressed_for_drawer(hidden)
+        for slot in getattr(self, "slot_widgets", []):
+            try:
+                slot.setVisible(not hidden)
+            except Exception:
+                pass
+        hint = getattr(self, "_empty_hint", None)
+        if hint is not None:
+            try:
+                hint.setVisible(not hidden)
+            except Exception:
+                pass
+        if hidden:
+            if hasattr(self, "title_label") and self.title_label is not None:
+                self.title_label.hide()
+        else:
+            if card is not None:
+                card.show()
+                card.setVisible(True)
+                card.update()
+            if hasattr(self, "update_title_visibility"):
+                self.update_title_visibility()
+            self.update()
+
     def is_drawer_open(self) -> bool:
         if self.current_drawer is None:
             return False
@@ -957,18 +1309,44 @@ class BigFolderWindow(QWidget):
             self.current_drawer = None
             return False
 
+    def _on_drawer_about_to_close(self):
+        if getattr(self, "_destroyed", False):
+            return
+        sender = self.sender()
+        if sender is not None and self.current_drawer is not None and sender is not self.current_drawer:
+            return
+        mgr = getattr(self, "manager", None)
+        if not getattr(mgr, "is_zen_hidden", False):
+            self.show()
+            self._set_hidden_for_drawer(False)
+            card = getattr(self, "card", None)
+            if card is not None and card.isVisible():
+                try:
+                    card.repaint()
+                except Exception:
+                    pass
+
     def on_drawer_closed(self, *args):
+        if getattr(self, "_destroyed", False):
+            return
         sender = self.sender()
         if sender is not None and self.current_drawer is not None and sender is not self.current_drawer:
             return
         self.current_drawer = None
-        self.card.setGraphicsEffect(None)
-        self.show()
-        self.card.show()
-        self.card.setVisible(True)
-        self.card.update()
-        self.update_title_visibility()
-        self.update()
+        mgr = getattr(self, "manager", None)
+        if mgr is not None:
+            mgr._last_drawer_closed_ts = time.monotonic()
+            if hasattr(mgr, "_schedule_idle_memory_trim"):
+                mgr._schedule_idle_memory_trim()
+        if not getattr(mgr, "is_zen_hidden", False):
+            self.show()
+            self._set_hidden_for_drawer(False)
+        else:
+            self._set_hidden_for_drawer(False)
+            if hasattr(self, "card") and self.card is not None:
+                self.card.hide()
+            if hasattr(self, "title_label") and self.title_label is not None:
+                self.title_label.hide()
         if hasattr(self, "desktop_watchdog") and self.config_manager.get("layer_mode", "bottom") == "bottom":
             self.desktop_watchdog.release_temporary_raise(immediate=True)
             self.apply_layer_mode()
@@ -977,26 +1355,38 @@ class BigFolderWindow(QWidget):
         """Cleanly collapses and closes active drawer, disconnecting signals to prevent race conditions"""
         if self.is_drawer_open():
             d = self.current_drawer
-            self.current_drawer = None
-            self.card.setGraphicsEffect(None)
-            try:
-                d.closed.disconnect(self.on_drawer_closed)
-            except Exception:
-                pass
+            mgr = getattr(self, "manager", None)
             if immediately:
+                self.current_drawer = None
+                if mgr is not None:
+                    mgr._last_drawer_closed_ts = time.monotonic()
+                    if hasattr(mgr, "_schedule_idle_memory_trim"):
+                        mgr._schedule_idle_memory_trim()
+                try:
+                    d.about_to_close.disconnect(self._on_drawer_about_to_close)
+                except Exception:
+                    pass
+                try:
+                    d.closed.disconnect(self.on_drawer_closed)
+                except Exception:
+                    pass
                 d.hide()
                 d.close()
+                if not getattr(mgr, "is_zen_hidden", False):
+                    self.show()
+                    self._set_hidden_for_drawer(False)
+                else:
+                    self._set_hidden_for_drawer(False)
+                    if hasattr(self, "card") and self.card is not None:
+                        self.card.hide()
+                    if hasattr(self, "title_label") and self.title_label is not None:
+                        self.title_label.hide()
+                if hasattr(self, "desktop_watchdog") and self.config_manager.get("layer_mode", "bottom") == "bottom":
+                    self.desktop_watchdog.release_temporary_raise(immediate=True)
+                    self.apply_layer_mode()
             else:
+                # 动画收起期间保持 closed 信号连接与卡片隐藏，避免底层原卡片提前显影造成双层重影
                 d.collapse_and_close()
-            self.show()
-            self.card.show()
-            self.card.setVisible(True)
-            self.card.update()
-            self.update_title_visibility()
-            self.update()
-            if hasattr(self, "desktop_watchdog") and self.config_manager.get("layer_mode", "bottom") == "bottom":
-                self.desktop_watchdog.release_temporary_raise(immediate=True)
-                self.apply_layer_mode()
 
     def summon_card_to_front(self, target_screen: Optional[Any] = None):
         """
@@ -1005,7 +1395,7 @@ class BigFolderWindow(QWidget):
         of the user on the active screen, exactly like an authentic mobile desktop launcher.
         """
         if self.is_drawer_open():
-            self.close_expanded_drawer()
+            self.close_expanded_drawer(immediately=True)
 
         self.is_summoned_front = True
 
@@ -1113,21 +1503,114 @@ class BigFolderWindow(QWidget):
     def open_expanded_drawer(self, show_search: bool = False, target_screen: Optional[Any] = None):
         """Opens authentic mobile Hero morphing expanded folder view"""
         if self.is_drawer_open():
-            d = self.current_drawer
-            self.current_drawer = None
-            self.card.setGraphicsEffect(None)
-            d.collapse_and_close()
+            cur_show_search = bool(
+                self.current_drawer is not None
+                and hasattr(self.current_drawer, "search_input")
+                and not self.current_drawer.search_input.isHidden()
+            )
+            if (
+                time.monotonic() - getattr(self, "_last_drawer_open_ts", 0.0) < 0.22
+                and (bool(show_search) == cur_show_search)
+            ):
+                return
+            self.close_expanded_drawer()
             return
 
-        # 展开时压淡原小卡片并隐藏标题，消除抽屉背后透出的双层重影（同时保持 isVisible() == True）
+        # 清理仍在 closing 动画中的旧抽屉，防止双抽屉重叠或旧回调误清状态
+        if self.current_drawer is not None:
+            stale = self.current_drawer
+            self.current_drawer = None
+            try:
+                stale.about_to_close.disconnect(self._on_drawer_about_to_close)
+            except Exception:
+                pass
+            try:
+                stale.closed.disconnect(self.on_drawer_closed)
+            except Exception:
+                pass
+            try:
+                stale.hide()
+                stale.close()
+            except Exception:
+                pass
+
+        # 停止翻页叠层后，先保持桌面卡片可见并抓取高清卡片快照
         overlay = getattr(self, "_page_turn_overlay", None)
         if overlay is not None:
             overlay.stop_and_hide()
-        self.title_label.hide()
-        from PySide6.QtWidgets import QGraphicsOpacityEffect
-        _card_fx = QGraphicsOpacityEffect(self.card)
-        _card_fx.setOpacity(0.0)
-        self.card.setGraphicsEffect(_card_fx)
+
+        card_snapshot = None
+        start_icon_sources: List[Dict[str, Any]] = []
+        start_card_opacity: Optional[float] = None
+        if (
+            hasattr(self, "card")
+            and self.card is not None
+            and self.card.isVisible()
+            and self.card.width() > 0
+            and self.card.height() > 0
+        ):
+            if getattr(self.card, "_suppressed_for_drawer", False):
+                self.card.set_suppressed_for_drawer(False)
+            if self.card.graphicsEffect() is not None:
+                self.card.setGraphicsEffect(None)
+            start_card_opacity = float(getattr(self.card, "opacity", 0.88))
+            for slot in getattr(self, "slot_widgets", []):
+                if slot is None or not slot.isVisible() or not hasattr(slot, "get_morph_icon_entries"):
+                    continue
+                try:
+                    slot_g = slot.mapToGlobal(QPoint(0, 0))
+                    for ent in slot.get_morph_icon_entries():
+                        lr = ent["local_rect"]
+                        start_icon_sources.append({
+                            "key": ent["key"],
+                            "pixmap": ent["pixmap"],
+                            "global_rect": QRectF(
+                                float(slot_g.x()) + lr.x(),
+                                float(slot_g.y()) + lr.y(),
+                                lr.width(),
+                                lr.height(),
+                            ),
+                            "is_cluster": ent["is_cluster"],
+                            "cluster_idx": ent.get("cluster_idx", -1),
+                        })
+                except Exception:
+                    pass
+            suppressed_slots = []
+            toast = getattr(self, "toast", None)
+            toast_was_visible = False
+            try:
+                # 仅抓取非共享装饰层（文字、聚合槽底框/+N、分页圆点），底板由单层玻璃连续插值绘制，共享图标由飞行层绘制
+                self.card._suppress_bg_paint = True
+                if toast is not None and toast.isVisible():
+                    toast_was_visible = True
+                    toast.hide()
+                for slot in getattr(self, "slot_widgets", []):
+                    if slot is not None:
+                        slot._suppress_icon_paint = True
+                        suppressed_slots.append(slot)
+                dpr = max(1.0, float(self.card.devicePixelRatioF() or 1.0))
+                phys_w = max(1, int(round(self.card.width() * dpr)))
+                phys_h = max(1, int(round(self.card.height() * dpr)))
+                card_pm = QPixmap(phys_w, phys_h)
+                card_pm.setDevicePixelRatio(dpr)
+                card_pm.fill(Qt.GlobalColor.transparent)
+                self.card.render(card_pm, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+                card_snapshot = card_pm if not card_pm.isNull() else None
+            except Exception:
+                card_snapshot = None
+            finally:
+                self.card._suppress_bg_paint = False
+                for slot in suppressed_slots:
+                    try:
+                        slot._suppress_icon_paint = False
+                    except Exception:
+                        pass
+                if toast_was_visible and toast is not None:
+                    try:
+                        toast.setVisible(True)
+                        toast.raise_()
+                    except Exception:
+                        pass
 
         folder = self.get_current_folder()
         f_name = self.get_current_folder_name()
@@ -1214,44 +1697,82 @@ class BigFolderWindow(QWidget):
         drawer_open_mode = self.config_manager.get_open_mode_for_drawer()
         open_app_mode = self.config_manager.get_open_app_mode()
 
-        drawer = ExpandedFolderDrawer(
-            folder_name=f_name,
-            items=items,
-            theme=theme,
-            start_radius=radius,
-            start_geo=start_geo,
-            target_geo=target_geo,
-            screen_geo=screen_geo,
-            open_mode=drawer_open_mode,
-            open_app_mode=open_app_mode,
-            config_manager=self.config_manager,
-            parent=None
-        )
-        drawer.request_set_open_mode.connect(self.set_open_app_mode)
-        drawer.folder_renamed.connect(self.on_drawer_folder_renamed)
-        drawer.item_changed.connect(self.on_drawer_item_changed)
-        drawer.item_removed.connect(self.on_drawer_item_removed)
-        drawer.item_moved.connect(self.on_drawer_item_moved)
-        drawer.request_move_to_desktop.connect(self.on_request_move_to_desktop)
-        drawer.request_recycle.connect(self.on_request_recycle)
-        drawer.files_dropped.connect(self.on_drawer_files_dropped)
-        drawer.web_items_dropped.connect(self.handle_dropped_web_bookmarks)
-        drawer.request_tidy_desktop.connect(lambda: self.action_tidy_desktop(auto_categorize=True))
-        drawer.request_open_settings.connect(self.action_open_settings)
-        drawer.status_toast.connect(self.toast.show_message)
-        drawer.closed.connect(self.on_drawer_closed)
-        self.current_drawer = drawer
+        drawer = None
+        try:
+            mgr = getattr(self, "manager", None)
+            if mgr is not None and hasattr(mgr, "_cancel_idle_memory_trim"):
+                mgr._cancel_idle_memory_trim()
+            drawer = ExpandedFolderDrawer(
+                folder_name=f_name,
+                items=items,
+                theme=theme,
+                start_radius=radius,
+                start_geo=start_geo,
+                target_geo=target_geo,
+                screen_geo=screen_geo,
+                open_mode=drawer_open_mode,
+                open_app_mode=open_app_mode,
+                config_manager=self.config_manager,
+                start_snapshot=card_snapshot,
+                start_icon_sources=start_icon_sources,
+                start_card_opacity=start_card_opacity,
+                parent=None
+            )
+            drawer.request_set_open_mode.connect(self.set_open_app_mode)
+            drawer.folder_renamed.connect(self.on_drawer_folder_renamed)
+            drawer.item_changed.connect(self.on_drawer_item_changed)
+            drawer.item_removed.connect(self.on_drawer_item_removed)
+            drawer.item_moved.connect(self.on_drawer_item_moved)
+            drawer.request_move_to_desktop.connect(self.on_request_move_to_desktop)
+            drawer.request_recycle.connect(self.on_request_recycle)
+            drawer.files_dropped.connect(self.on_drawer_files_dropped)
+            drawer.web_items_dropped.connect(self.handle_dropped_web_bookmarks)
+            drawer.request_tidy_desktop.connect(lambda: self.action_tidy_desktop(auto_categorize=True))
+            drawer.request_open_settings.connect(self.action_open_settings)
+            drawer.status_toast.connect(self.toast.show_message)
+            drawer.about_to_close.connect(self._on_drawer_about_to_close)
+            drawer.closed.connect(self.on_drawer_closed)
+            self.current_drawer = drawer
+            self._last_drawer_open_ts = time.monotonic()
 
-        # Keep desktop card and title label resting stably underneath drawer overlay.
-        # Eliminates hide/show flicker and avoids breaking Qt backing store rendering.
-        self.update()
+            if show_search:
+                drawer.show_search_input(focus=False)
+                drawer._pending_focus_search = True
 
-        drawer.show()
-        drawer.raise_()
-        drawer.activateWindow()
-        drawer.open_animated()
-        if show_search:
-            drawer.show_search_input(focus=True)
+            # 先备好与桌面小卡片完全一致的第 0 帧并上屏，再隐藏底层卡片并在下一拍起步计时（零丢头帧）
+            drawer.prepare_open()
+            drawer.show()
+            drawer.raise_()
+            drawer.activateWindow()
+            drawer.repaint()
+            self._set_hidden_for_drawer(True)
+
+            def _kick_open(d_ref=drawer):
+                try:
+                    if d_ref is self.current_drawer and not getattr(d_ref, "is_closing", False) and not getattr(d_ref, "_already_closed", False):
+                        d_ref.start_open_animation()
+                except Exception:
+                    pass
+
+            QTimer.singleShot(0, _kick_open)
+        except Exception:
+            if drawer is not None:
+                try:
+                    drawer.about_to_close.disconnect(self._on_drawer_about_to_close)
+                except Exception:
+                    pass
+                try:
+                    drawer.closed.disconnect(self.on_drawer_closed)
+                except Exception:
+                    pass
+                try:
+                    drawer.hide()
+                    drawer.close()
+                except Exception:
+                    pass
+            self.current_drawer = None
+            self._set_hidden_for_drawer(False)
+            raise
 
     def on_drawer_files_dropped(self, file_paths: List[str], target_slot: int = -1):
         self.handle_dropped_files(file_paths, target_slot)
@@ -1356,9 +1877,8 @@ class BigFolderWindow(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self.is_drawer_open():
-            self.card.show()
-            self.update_title_visibility()
+        if not self.is_drawer_open() and not getattr(getattr(self, "manager", None), "is_zen_hidden", False):
+            self._set_hidden_for_drawer(False)
         self.apply_layer_mode()
         self.apply_blur_effect()
         if hasattr(self, "desktop_watchdog"):
@@ -1375,14 +1895,13 @@ class BigFolderWindow(QWidget):
             if self.isMinimized():
                 self.setWindowState(Qt.WindowState.WindowNoState)
                 self.show()
-                if hasattr(self, "card") and not self.is_drawer_open():
-                    self.card.show()
-                    self.update_title_visibility()
                 if self.config_manager.get("layer_mode", "bottom") == "bottom":
                     if hasattr(self, "desktop_watchdog"):
                         self.desktop_watchdog.re_bed()
                     else:
                         self.apply_layer_mode()
+            if not self.is_drawer_open() and not getattr(getattr(self, "manager", None), "is_zen_hidden", False):
+                self._set_hidden_for_drawer(False)
         elif event.type() == QEvent.Type.ActivationChange:
             if not self.isActiveWindow() and getattr(self, "is_summoned_front", False):
                 # When user clicks outside the elevated card (to another window or desktop),
@@ -1406,7 +1925,7 @@ class BigFolderWindow(QWidget):
         text = event.text()
         if text and text.isprintable() and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             self.open_expanded_drawer(show_search=True)
-            if self.current_drawer and hasattr(self.current_drawer, "search_input") and self.current_drawer.search_input.isVisible():
+            if self.current_drawer and hasattr(self.current_drawer, "search_input") and not self.current_drawer.search_input.isHidden():
                 self.current_drawer.search_input.setText(text)
                 self.current_drawer.search_input.setCursorPosition(len(text))
             event.accept()
@@ -2026,7 +2545,7 @@ class BigFolderWindow(QWidget):
             self.current_drawer.apply_open_app_mode(mode)
         desc = {
             "double": "打开方式：双击打开",
-            "hybrid": "打开方式：卡片单击 · 抽屉双击",
+            "hybrid": "打开方式：折叠单击 · 展开后双击",
             "single": "打开方式：单击打开",
         }.get(mode, "打开方式已更新")
         self.toast.show_message(desc)
@@ -2740,6 +3259,13 @@ class BigFolderWindow(QWidget):
 
 
     def closeEvent(self, event):
+        self._destroyed = True
+        adj_timer = getattr(self, "_adj_prewarm_timer", None)
+        if adj_timer is not None:
+            try:
+                adj_timer.stop()
+            except Exception:
+                pass
         if self in BigFolderWindow._instances:
             BigFolderWindow._instances.remove(self)
         if self.manager is not None and hasattr(self, "instance_id") and self.instance_id in self.manager.windows:
@@ -2864,12 +3390,100 @@ class BigFolderWindowManager:
         self._home_timer = None
         self.is_zen_hidden = False
         self._zen_saved_windows = []
+        self._last_drawer_closed_ts: float = 0.0
+        self._prewarm_queue: List[Dict[str, Any]] = []
+        self._prewarm_timer: Optional[QTimer] = None
+        self._idle_trim_timer: Optional[QTimer] = None
+        self._settings_dialog = None
+        self.latest_update_info: Optional[Dict[str, Any]] = None
+        self._update_status_listeners: List[Any] = []
         self.layout_scale = 1.0
         self.desktop_blank_handler = desktop_layer.DesktopBlankDoubleClickHandler()
-        self.desktop_blank_handler.desktop_blank_double_clicked.connect(self.toggle_zen_mode)
+        self.desktop_blank_handler.desktop_blank_double_clicked.connect(self._on_desktop_blank_double_clicked)
         if self.config_manager.is_double_click_desktop_hide_enabled():
             self.desktop_blank_handler.enable()
         self.shared_storage_engine = ManagedStorageEngine(self.config_manager)
+
+    def _on_desktop_blank_double_clicked(self):
+        """屏蔽抽屉展开期间及刚关闭 450ms 内的双击空白误触禅模式。"""
+        if any(w.is_drawer_open() for w in self.windows.values() if hasattr(w, "is_drawer_open")):
+            return
+        if time.monotonic() - getattr(self, "_last_drawer_closed_ts", 0.0) < 0.45:
+            return
+        self.toggle_zen_mode()
+
+    def _schedule_idle_memory_trim(self):
+        """抽屉关闭 30 秒无操作后温和回落工作集，控制常驻内存占用。"""
+        if self._idle_trim_timer is None:
+            self._idle_trim_timer = QTimer()
+            self._idle_trim_timer.setSingleShot(True)
+            self._idle_trim_timer.setInterval(30000)
+            self._idle_trim_timer.timeout.connect(self._on_idle_memory_trim)
+        self._idle_trim_timer.start()
+
+    def _cancel_idle_memory_trim(self):
+        if self._idle_trim_timer is not None and self._idle_trim_timer.isActive():
+            self._idle_trim_timer.stop()
+
+    def _on_idle_memory_trim(self):
+        if any(w.is_drawer_open() for w in self.windows.values() if hasattr(w, "is_drawer_open")):
+            return
+        try:
+            desktop_layer.trim_process_working_set()
+        except Exception:
+            pass
+
+    def _start_idle_icon_prewarm(self):
+        """启动后空闲时段低优先级分片预热全部文件夹图标到 L1 内存缓存。"""
+        if not self.windows:
+            return
+        seen = set()
+        queue = []
+        for folder in self.config_manager.get_folders():
+            for it in (folder.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                p = it.get("path", "")
+                n = it.get("name", "")
+                c = it.get("custom_icon", "")
+                if not (p or n):
+                    continue
+                sig = (p, n, c)
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                queue.append(it)
+        if not queue:
+            return
+        self._prewarm_queue = queue
+        if self._prewarm_timer is None:
+            self._prewarm_timer = QTimer()
+            self._prewarm_timer.setInterval(30)
+            self._prewarm_timer.timeout.connect(self._prewarm_next_chunk)
+        self._prewarm_timer.start()
+
+    def _prewarm_next_chunk(self):
+        if not self._prewarm_queue or not self.windows:
+            if self._prewarm_timer is not None:
+                self._prewarm_timer.stop()
+            self._prewarm_queue = []
+            return
+        # 避让正在播放的翻页或抽屉过渡动画，防止主线程磁盘加载引起掉帧
+        for w in self.windows.values():
+            ov = getattr(w, "_page_turn_overlay", None)
+            if ov is not None and getattr(ov, "_anim_running", False):
+                return
+            dr = getattr(w, "current_drawer", None)
+            if dr is not None and getattr(dr, "_anim_running", False):
+                return
+        chunk = self._prewarm_queue[:3]
+        self._prewarm_queue = self._prewarm_queue[3:]
+        try:
+            prewarm_icons_batch(chunk, 128)
+        except Exception:
+            pass
+        if not self._prewarm_queue and self._prewarm_timer is not None:
+            self._prewarm_timer.stop()
 
     def start(self):
         # 布局画布只记录一次：即用户保存这份布局时所在的屏幕可用区域。
@@ -2987,6 +3601,9 @@ class BigFolderWindowManager:
         # 首帧渲染完成后修剪一次工作集：PySide6 / WinRT 导入期与启动解包的冷页
         # 交回系统，任务管理器里的常驻内存从 ~260MB 降到 ~30MB，且不影响状态。
         QTimer.singleShot(3000, desktop_layer.trim_process_working_set)
+
+        # 启动后低优先级分片预热全部文件夹图标（3 项/30ms），避免首次展开卡顿
+        QTimer.singleShot(800, self._start_idle_icon_prewarm)
 
         # 仅在真实桌面环境开启桌面更新快捷方式监听与失效图标清理（offscreen 单测不监听真实桌面）
         if not headless and self.shared_storage_engine is not None:
@@ -3598,6 +4215,7 @@ class BigFolderWindowManager:
             from taskbar_battery import TaskbarBatteryBar
             bar = TaskbarBatteryBar(config_manager=self.config_manager)
             bar.selection_changed.connect(self._save_taskbar_battery_keys)
+            bar.right_margin_changed.connect(self._save_taskbar_battery_right_margin)
             bar.offset_changed.connect(self._save_taskbar_battery_offset)
             bar.lock_changed.connect(self._save_taskbar_battery_locked)
             bar.refresh_requested.connect(self._refresh_battery)
@@ -3613,6 +4231,12 @@ class BigFolderWindowManager:
     def _save_taskbar_battery_keys(self, keys: list):
         cfg = self.config_manager.get_home_cards_config()
         cfg["taskbar_battery_keys"] = [str(k) for k in (keys or [])]
+        self.config_manager.set_home_cards_config(cfg)
+
+    def _save_taskbar_battery_right_margin(self, margin: int):
+        cfg = self.config_manager.get_home_cards_config()
+        cfg["taskbar_battery_right_margin"] = max(0, int(margin))
+        cfg["taskbar_battery_offset_x"] = 0
         self.config_manager.set_home_cards_config(cfg)
 
     def _save_taskbar_battery_offset(self, offset_x: int):
@@ -4054,6 +4678,25 @@ class BigFolderWindowManager:
         # 等比缩放后相对布局不变；只有真的越出各自所在屏幕才钳位该窗口
         if self._any_window_outside():
             self._clamp_once()
+        if not getattr(self, "is_zen_hidden", False):
+            def _rebed_visible_widgets():
+                if getattr(self, "is_zen_hidden", False):
+                    return
+                all_w = list(self.windows.values())
+                for attr in ("weather_window", "clock_window", "monitor_window", "memo_window",
+                             "media_window", "everything_window", "file_shelf_window",
+                             "home_cards", "battery_panel", "home_dock"):
+                    w = getattr(self, attr, None)
+                    if w is not None:
+                        all_w.append(w)
+                for w in all_w:
+                    try:
+                        wd = getattr(w, "desktop_watchdog", None)
+                        if wd is not None and wd.enabled and getattr(w, "_intended_visible", w.isVisible()):
+                            wd.re_bed(force=True)
+                    except RuntimeError:
+                        pass
+            QTimer.singleShot(180, _rebed_visible_widgets)
 
     @staticmethod
     def _find_free_desktop_slot(size: QSize, occupied, avail: QRect, gap: int = 16,
@@ -4528,6 +5171,8 @@ class BigFolderWindowManager:
                 w.desktop_watchdog.set_enabled(True)
             x, y = saved_positions.get(id(w), (w.x(), w.y()))
             self._zen_restore_window(w, x, y)
+            if hasattr(w, "desktop_watchdog") and w.desktop_watchdog is not None:
+                w.desktop_watchdog.re_bed(force=True)
 
 
     def create_instance_from_data(self, inst_data: dict) -> BigFolderWindow:
@@ -4591,13 +5236,72 @@ class BigFolderWindowManager:
     def open_legacy_migrator(self, parent=None):
         return self.open_asset_migrator(parent=parent)
 
-    def open_settings_dialog(self, tab_index: int = 0):
+    def has_unignored_update(self) -> bool:
+        info = self.latest_update_info
+        if not isinstance(info, dict) or not info.get("ok") or not info.get("has_update"):
+            return False
+        latest = str(info.get("latest_version") or "").strip().lstrip("vV")
+        if not latest:
+            return False
+        ignored = self.config_manager.get_update_settings().get("ignored_version", "").strip().lstrip("vV")
+        return latest != ignored
+
+    def set_latest_update_info(self, info: Optional[Dict[str, Any]]):
+        self.latest_update_info = dict(info) if isinstance(info, dict) else None
+        for cb in list(self._update_status_listeners):
+            try:
+                cb(self.latest_update_info)
+            except Exception:
+                pass
+
+    def check_for_updates_async(self, manual: bool = False) -> bool:
+        try:
+            import stacky as _stacky_pkg
+            from update_service import get_update_service
+            cur_ver = str(getattr(_stacky_pkg, "__version__", "1.0.6") or "1.0.6")
+            return get_update_service().check_async(current_version=cur_ver, manual=manual)
+        except Exception as e:
+            print("Failed to check updates:", e)
+            return False
+
+    def ignore_update_version(self, version: str):
+        ver = str(version or "").strip().lstrip("vV")
+        upd_cfg = self.config_manager.get_update_settings()
+        upd_cfg["ignored_version"] = ver
+        self.config_manager.set_update_settings(upd_cfg)
+        self.set_latest_update_info(self.latest_update_info)
+
+    def open_settings_dialog(self, tab_index: int = 0, auto_check_update: bool = False):
+        existing = getattr(self, "_settings_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    if hasattr(existing, "nav_list"):
+                        clamped = max(0, min(int(tab_index), existing.nav_list.count() - 1))
+                        existing.nav_list.setCurrentRow(clamped)
+                    existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
+                    if auto_check_update and hasattr(existing, "trigger_update_check"):
+                        existing.trigger_update_check()
+                    return
+            except RuntimeError:
+                self._settings_dialog = None
         try:
             from settings_dialog import SettingsDialog
-            dlg = SettingsDialog(self.config_manager, window_manager=self, initial_tab=tab_index, parent=None)
+            dlg = SettingsDialog(
+                self.config_manager,
+                window_manager=self,
+                initial_tab=tab_index,
+                parent=None,
+                auto_check_update=auto_check_update,
+            )
+            self._settings_dialog = dlg
             dlg.exec()
         except Exception as e:
             print("Failed to open settings dialog:", e)
+        finally:
+            self._settings_dialog = None
 
     def toggle_summon(self, folder_name: Optional[str] = None, open_drawer: Optional[bool] = None):
         if self.is_zen_hidden:
@@ -4752,6 +5456,20 @@ class BigFolderWindowManager:
             usage_tracker.remove_launch_listener(self._on_app_launched)
         except Exception:
             pass
+        if getattr(self, "_idle_trim_timer", None) is not None:
+            try:
+                self._idle_trim_timer.stop()
+            except Exception:
+                pass
+            self._idle_trim_timer = None
+        if getattr(self, "_prewarm_timer", None) is not None:
+            try:
+                self._prewarm_timer.stop()
+            except Exception:
+                pass
+            self._prewarm_timer = None
+        self._prewarm_queue = []
+
         if getattr(self, "_frequent_refresh_timer", None) is not None:
             try:
                 self._frequent_refresh_timer.stop()
@@ -4788,7 +5506,8 @@ class BigFolderWindowManager:
                 pass
 
         for attr in ("weather_window", "clock_window", "monitor_window", "memo_window",
-                     "media_window", "everything_window", "file_shelf_window"):
+                     "media_window", "everything_window", "file_shelf_window",
+                     "home_cards", "battery_panel"):
             widget_win = getattr(self, attr, None)
             if widget_win is not None:
                 if getattr(widget_win, "desktop_watchdog", None) is not None:

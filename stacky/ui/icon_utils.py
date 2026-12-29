@@ -215,9 +215,42 @@ def _relocate_stale_icon(icon_file: str, target: str, args: str = "") -> str:
     return max(set(candidates), key=os.path.getmtime)
 
 
+_WIN_ICON_RESOURCE_EXTS = (".ico", ".exe", ".dll", ".icl")
+_IMAGE_PREVIEW_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+
+
+def _load_image_thumbnail_pixmap(img_path: str, target_size: int) -> Optional[QPixmap]:
+    """为本地图片文件生成居中裁切正方形缩略图，供卡片/抽屉直接预览。"""
+    if not img_path or not os.path.isfile(img_path):
+        return None
+    try:
+        fsize = os.path.getsize(img_path)
+        if fsize <= 0 or fsize > 25 * 1024 * 1024:
+            return None
+        img = QImage(img_path)
+        if img.isNull() or img.width() <= 0 or img.height() <= 0:
+            return None
+        w, h = img.width(), img.height()
+        side = min(w, h)
+        x0 = (w - side) // 2
+        y0 = (h - side) // 2
+        sq = img.copy(x0, y0, side, side)
+        scaled = sq.scaled(
+            int(target_size),
+            int(target_size),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pm = QPixmap.fromImage(scaled)
+        return None if pm.isNull() else normalize_icon_pixmap(pm, target_size)
+    except Exception:
+        return None
+
+
 def heal_shortcut_icon(lnk_path: str, allow_target_fallback: bool = False) -> str:
     """自愈 .lnk 的 IconLocation，返回写入的新值；无需修改或失败返回 ''。
 
+    - 图标文件后缀非法（如历史误写的 .png,0 / .bmp,0）：优先重算合法图标源，无合法源则重置为 ',0'。
     - 图标文件失效（应用升级换了版本目录/文件名）：重新定位并写回。
     - 目标 exe 无内嵌图标：改用同目录 app.ico / icon.ico。
     - allow_target_fallback：空 IconLocation 时按统一解析补一个**确实存在**的图标源
@@ -232,8 +265,17 @@ def heal_shortcut_icon(lnk_path: str, allow_target_fallback: bool = False) -> st
     icon_file = loc.split(",")[0].strip()
     target = (props["target"] or "").strip()
     new_file = ""
+    clear_invalid = False
 
-    if icon_file and not os.path.exists(icon_file):
+    if icon_file and os.path.splitext(icon_file)[1].lower() not in _WIN_ICON_RESOURCE_EXTS:
+        # Windows .lnk IconLocation 仅支持 .ico/.exe/.dll/.icl，写入 .png/.bmp 会导致 Explorer 白纸图标
+        inferred = resolve_icon_location_for_path(target) if (target and not target.lower().endswith(".lnk") and os.path.exists(target)) else ""
+        inferred_file = inferred.split(",")[0].strip() if inferred else ""
+        if inferred_file and os.path.exists(inferred_file):
+            new_file = inferred_file
+        else:
+            clear_invalid = True
+    elif icon_file and not os.path.exists(icon_file):
         new_file = _relocate_stale_icon(icon_file, target, props.get("args", ""))
     elif not icon_file and target and os.path.exists(target):
         try:
@@ -247,11 +289,14 @@ def heal_shortcut_icon(lnk_path: str, allow_target_fallback: bool = False) -> st
             inferred = "" if target.lower().endswith(".lnk") else resolve_icon_location_for_path(target)
             new_file = inferred.split(",")[0].strip() if inferred else ""
 
-    if not new_file or not os.path.exists(new_file):
-        return ""
-    tail = loc.split(",", 1)[1].strip() if "," in loc else ""
-    idx = int(tail) if tail.isdigit() else 0
-    new_loc = f"{new_file},{idx}"
+    if clear_invalid:
+        new_loc = ",0"
+    else:
+        if not new_file or not os.path.exists(new_file):
+            return ""
+        tail = loc.split(",", 1)[1].strip() if "," in loc else ""
+        idx = int(tail) if tail.isdigit() else 0
+        new_loc = f"{new_file},{idx}"
     if new_loc == loc:
         return ""
 
@@ -316,9 +361,9 @@ def resolve_icon_location_for_path(path: str) -> str:
         if target and not target.lower().endswith(".lnk") and os.path.exists(target):
             return resolve_icon_location_for_path(target)
         return ""
-    if low.endswith((".ico", ".png", ".bmp")):
+    if low.endswith(".ico"):
         return f"{real},0"
-    if low.endswith((".exe", ".dll")):
+    if low.endswith((".exe", ".dll", ".icl")):
         try:
             count = ctypes.windll.shell32.ExtractIconExW(
                 ctypes.c_wchar_p(real), -1, None, None, 0)
@@ -1575,7 +1620,7 @@ def draw_bookmark_icon(url: str, title: str = "", size: int = 128) -> QPixmap:
 
 
 _IN_MEMORY_PIXMAP_CACHE = OrderedDict()
-_MAX_PIXMAP_CACHE_ENTRIES = 512
+_MAX_PIXMAP_CACHE_ENTRIES = 256
 _PIXMAP_CACHE_LOCK = threading.RLock()
 
 
@@ -1606,6 +1651,25 @@ def clear_in_memory_pixmap_cache():
         _IN_MEMORY_PIXMAP_CACHE.clear()
 
 
+_ICON_DISK_CACHE_VER = "v7_thumb"
+
+
+def _get_lnk_mtime_tag(path: str) -> str:
+    if not path or not path.lower().endswith(".lnk"):
+        return ""
+    try:
+        return str(os.stat(path).st_mtime_ns)
+    except Exception:
+        return ""
+
+
+def _icon_cache_hash(real_path: str, custom_real: str, d_name: str, target_size, ver: str, mtime_tag: str = "") -> str:
+    raw = f"{real_path}|{custom_real}|{d_name}|{target_size}|{ver}"
+    if mtime_tag:
+        raw += f"|{mtime_tag}"
+    return hashlib.md5(raw.encode("utf-8", "ignore")).hexdigest()
+
+
 def invalidate_icon_cache_for_path(file_path: str):
     """失效指定路径（含解析后目标路径）对应的 L1 内存图标缓存与磁盘 PNG 缓存。"""
     if not file_path:
@@ -1625,6 +1689,15 @@ def invalidate_icon_cache_for_path(file_path: str):
         except Exception:
             pass
         return vals
+
+    def _add_disk_variants(rp: str, custom_p: str, disp_l: str, tsize_s):
+        if not rp:
+            return
+        disk_targets.add(os.path.join(CACHE_DIR, f"{_icon_cache_hash(rp, custom_p, disp_l, tsize_s, 'v5_native')}.png"))
+        disk_targets.add(os.path.join(CACHE_DIR, f"{_icon_cache_hash(rp, custom_p, disp_l, tsize_s, _ICON_DISK_CACHE_VER)}.png"))
+        mtime_tag = _get_lnk_mtime_tag(rp)
+        if mtime_tag:
+            disk_targets.add(os.path.join(CACHE_DIR, f"{_icon_cache_hash(rp, custom_p, disp_l, tsize_s, _ICON_DISK_CACHE_VER, mtime_tag)}.png"))
 
     match_norms = _norm_variants(clean_input) | _norm_variants(real_path)
     disk_targets = set()
@@ -1646,11 +1719,7 @@ def invalidate_icon_cache_for_path(file_path: str):
                     disp_l = (parts[2] or "").strip().lower()
                     tsize_s = str(parts[3])
                     for rp in {real_path, clean_input}:
-                        if rp:
-                            ck = hashlib.md5(
-                                f"{rp}|{custom_p}|{disp_l}|{tsize_s}|v5_native".encode("utf-8", "ignore")
-                            ).hexdigest()
-                            disk_targets.add(os.path.join(CACHE_DIR, f"{ck}.png"))
+                        _add_disk_variants(rp, custom_p, disp_l, tsize_s)
 
     base_name_lower = os.path.splitext(os.path.basename(real_path or clean_input))[0].strip().lower()
     disp_candidates = {"", base_name_lower}
@@ -1660,10 +1729,7 @@ def invalidate_icon_cache_for_path(file_path: str):
             continue
         for dn in disp_candidates:
             for sz in size_candidates:
-                ck = hashlib.md5(
-                    f"{rp}||{dn}|{sz}|v5_native".encode("utf-8", "ignore")
-                ).hexdigest()
-                disk_targets.add(os.path.join(CACHE_DIR, f"{ck}.png"))
+                _add_disk_variants(rp, "", dn, sz)
 
     for cache_file in disk_targets:
         try:
@@ -1695,23 +1761,19 @@ def get_app_icon_pixmap(file_path: str, display_name: str = "", target_size: int
 
     d_name = (display_name or "").strip().lower()
     b_name = os.path.splitext(os.path.basename(real_path))[0].lower()
-    t_target = (resolve_shortcut_target(real_path) or "").lower() if real_path.lower().endswith(".lnk") else ""
+    is_lnk = real_path.lower().endswith(".lnk")
+    mtime_tag = _get_lnk_mtime_tag(real_path) if (not custom_real and is_lnk) else ""
 
-    # .lnk 的 IconLocation 优先于缓存与 Shell 取图：SHGetFileInfo(.lnk) 往往只返回
-    # 目标 exe 的图标（米哈游启动器 / Electron 通用方块），会盖掉快捷方式指定的专属 ico。
-    if not custom_real and real_path.lower().endswith(".lnk"):
-        lnk_pm = normalize_icon_pixmap(resolve_shortcut_icon_pixmap(real_path, target_size), target_size)
-        if lnk_pm is not None and not lnk_pm.isNull():
-            _store_in_memory_pixmap(mem_key, lnk_pm)
-            return lnk_pm
-
-    cache_key = hashlib.md5((real_path + "|" + custom_real + "|" + d_name + "|" + str(target_size) + "|v5_native").encode("utf-8", "ignore")).hexdigest()
+    cache_key = _icon_cache_hash(real_path, custom_real, d_name, target_size, _ICON_DISK_CACHE_VER, mtime_tag)
     cache_file = os.path.join(CACHE_DIR, f"{cache_key}.png")
 
+    # 先查询 PNG 磁盘缓存，命中即返回，避免触发 .lnk COM 解析阻塞主线程
     if os.path.exists(cache_file):
         pm = QPixmap(cache_file)
         if not pm.isNull() and not is_generic_blank_document_icon(pm):
-            pm = normalize_icon_pixmap(pm, target_size)
+            # v6_lnk 落盘前已完成 normalize_icon_pixmap；尺寸匹配时跳过重复像素扫描
+            if pm.width() != target_size or pm.height() != target_size:
+                pm = normalize_icon_pixmap(pm, target_size)
             _store_in_memory_pixmap(mem_key, pm)
             return pm
         elif not pm.isNull() and is_generic_blank_document_icon(pm):
@@ -1719,6 +1781,41 @@ def get_app_icon_pixmap(file_path: str, display_name: str = "", target_size: int
                 os.remove(cache_file)
             except Exception:
                 pass
+
+    t_target = (resolve_shortcut_target(real_path) or "").lower() if is_lnk else ""
+
+    # 本地图片文件（或指向本地图片的引用 .lnk）直接渲染居中正方形超椭圆缩略图
+    if not custom_real:
+        img_candidate = ""
+        if os.path.splitext(real_path)[1].lower() in _IMAGE_PREVIEW_EXTS and os.path.isfile(real_path):
+            img_candidate = real_path
+        elif is_lnk:
+            lnk_props = _read_shortcut_properties(real_path)
+            raw_tgt = str((lnk_props or {}).get("target") or "").strip()
+            if raw_tgt and os.path.splitext(raw_tgt)[1].lower() in _IMAGE_PREVIEW_EXTS and os.path.isfile(raw_tgt):
+                img_candidate = raw_tgt
+        if img_candidate:
+            thumb_pm = _load_image_thumbnail_pixmap(img_candidate, target_size)
+            if thumb_pm is not None and not thumb_pm.isNull():
+                try:
+                    thumb_pm.save(cache_file, "PNG")
+                except Exception:
+                    pass
+                _store_in_memory_pixmap(mem_key, thumb_pm)
+                return thumb_pm
+
+    # .lnk 的 IconLocation 优先于 Shell 取图：SHGetFileInfo(.lnk) 往往只返回
+    # 目标 exe 的图标（米哈游启动器 / Electron 通用方块），会盖掉快捷方式指定的专属 ico。
+    if not custom_real and is_lnk:
+        lnk_pm = normalize_icon_pixmap(resolve_shortcut_icon_pixmap(real_path, target_size), target_size)
+        if lnk_pm is not None and not lnk_pm.isNull():
+            if not is_generic_blank_document_icon(lnk_pm):
+                try:
+                    lnk_pm.save(cache_file, "PNG")
+                except Exception:
+                    pass
+            _store_in_memory_pixmap(mem_key, lnk_pm)
+            return lnk_pm
 
     pixmap = None
 

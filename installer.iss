@@ -1,9 +1,9 @@
 ; Inno Setup 6 Script for Stacky (灵叠)
 #define MyAppName "Stacky 灵叠"
-#define MyAppVersion "1.0.6-beta"
+#define MyAppVersion "1.0.6"
 #define MyAppPublisher "Stacky Desktop Labs"
-#define MyAppExeName "BigFolderLauncher.exe"
-#define SourceAppDir "dist\BigFolderLauncher"
+#define MyAppExeName "Stacky.exe"
+#define SourceAppDir "dist\Stacky"
 
 [Setup]
 AppId={{8B3654E7-B647-4E9A-A37F-C8659101BC4F}
@@ -46,6 +46,7 @@ Source: "{#SourceAppDir}\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexis
 Source: "{#SourceAppDir}\*"; DestDir: "{app}"; Excludes: "config.json,.usage_stats.json,*.old_locked_*"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly uninsremovereadonly
 
 [InstallDelete]
+Type: files; Name: "{app}\BigFolderLauncher.exe"
 Type: files; Name: "{autoprograms}\仿手机大文件夹.lnk"
 Type: files; Name: "{autoprograms}\仿手机大文件夹启动台.lnk"
 Type: files; Name: "{autoprograms}\仿手机大文件夹\仿手机大文件夹.lnk"
@@ -107,7 +108,7 @@ begin
     Exit;
   end;
   // 6. 首次全新安装默认路径
-  Result := ExpandConstant('{localappdata}\Programs\BigFolderLauncher');
+  Result := ExpandConstant('{localappdata}\Programs\Stacky');
 end;
 
 function IsFileExclusivelyWritable(const FileName: String): Boolean;
@@ -198,11 +199,14 @@ begin
       Log('Warning: Failed to remove legacy uninstall key: ' + LegacyUninstallKey);
   end;
 
-  // 清理 MuiCache 中旧版程序友好名缓存
+  // 清理 MuiCache 中新旧版程序友好名缓存
   if AppDir <> '' then
   begin
     MuiCacheKey := 'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache';
     AppExePath := AddBackslash(AppDir) + '{#MyAppExeName}';
+    RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.FriendlyAppName');
+    RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.ApplicationCompany');
+    AppExePath := AddBackslash(AppDir) + 'BigFolderLauncher.exe';
     RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.FriendlyAppName');
     RegDeleteValue(HKCU, MuiCacheKey, AppExePath + '.ApplicationCompany');
   end;
@@ -210,9 +214,9 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, AppExe, OpenGlDll: String;
+  AppDir, AppExe, LegacyExe, OpenGlDll: String;
   ResultCode, I: Integer;
-  ExeUnlocked, GlUnlocked: Boolean;
+  ExeUnlocked, LegacyUnlocked, GlUnlocked: Boolean;
 begin
   Result := '';
   NeedsRestart := False;
@@ -224,16 +228,22 @@ begin
     Exit;
 
   AppExe := AddBackslash(AppDir) + '{#MyAppExeName}';
+  LegacyExe := AddBackslash(AppDir) + 'BigFolderLauncher.exe';
   OpenGlDll := AddBackslash(AppDir) + '_internal\PySide6\opengl32sw.dll';
 
-  // 1. 优先通过 IPC 发送优雅退出指令 (--quit)
+  // 1. 优先通过 IPC 发送优雅退出指令 (--quit)，同时兼容新旧主程序名
   if FileExists(AppExe) then
   begin
     Exec(AppExe, '--quit', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
+  if FileExists(LegacyExe) then
+  begin
+    Exec(LegacyExe, '--quit', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 
   // 2. 强制终止残留进程树，确保无后台常驻句柄
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM BigFolderLauncher.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   // 3. 剥离安装目录下可能存在的只读属性，防止 DeleteFile 返回拒绝访问 (Error 5)
   Exec(ExpandConstant('{sys}\attrib.exe'), '-R "' + AppDir + '\*" /S /D', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -242,12 +252,14 @@ begin
   for I := 1 to 25 do
   begin
     ExeUnlocked := IsFileExclusivelyWritable(AppExe);
+    LegacyUnlocked := IsFileExclusivelyWritable(LegacyExe);
     GlUnlocked := IsFileExclusivelyWritable(OpenGlDll);
-    if ExeUnlocked and GlUnlocked then
+    if ExeUnlocked and LegacyUnlocked and GlUnlocked then
       Break;
-    if (I mod 5 = 0) or (not ExeUnlocked) then
+    if (I mod 5 = 0) or (not ExeUnlocked) or (not LegacyUnlocked) then
     begin
       Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM BigFolderLauncher.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
     Sleep(200);
   end;

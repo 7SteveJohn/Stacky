@@ -652,12 +652,16 @@ class BaseDesktopWidgetWindow(ResizableWidgetMixin, SnapDragMixin, QWidget):
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.Tool |
-            Qt.WindowType.SubWindow
+            Qt.WindowType.Tool
         )
         if parent is None:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+
+        self._intended_visible = False
+        self.desktop_watchdog = desktop_layer.DesktopWatchdog(
+            self, check_interval_ms=1000, parent=self, auto_start=False
+        )
 
         base_font = QFont()
         base_font.setFamilies(_FONT_FAMILIES_TEXT)
@@ -771,17 +775,59 @@ class BaseDesktopWidgetWindow(ResizableWidgetMixin, SnapDragMixin, QWidget):
             )
         painter.end()
 
+    def _is_automated_env(self) -> bool:
+        app = QApplication.instance()
+        return bool(app is not None and app.platformName() == "offscreen")
+
+    def setVisible(self, visible: bool):
+        self._intended_visible = bool(visible)
+        wd = getattr(self, "desktop_watchdog", None)
+        if not visible and wd is not None:
+            wd.set_enabled(False)
+        super().setVisible(visible)
+        if (
+            visible
+            and wd is not None
+            and not self._is_automated_env()
+            and not getattr(getattr(self, "manager", None), "is_zen_hidden", False)
+            and (not wd.enabled or not wd.watchdog_timer.isActive())
+        ):
+            wd.start()
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._intended_visible = True
         t = getattr(self, "timer", None)
         if t is not None and hasattr(t, "isActive") and not t.isActive():
             t.start()
         # 首次显示时按已恢复的尺寸适配一次，并把把手提到所有内容控件之上
         self._apply_responsive_scale()
         self._place_resize_grip()
-        desktop_layer.pin_to_desktop(int(self.winId()))
-        QTimer.singleShot(60, lambda: desktop_layer.pin_to_desktop(int(self.winId())) if self.isVisible() else None)
-        QTimer.singleShot(220, lambda: desktop_layer.pin_to_desktop(int(self.winId())) if self.isVisible() else None)
+        if not self._is_automated_env():
+            desktop_layer.pin_to_desktop(int(self.winId()))
+            wd = getattr(self, "desktop_watchdog", None)
+            if (
+                wd is not None
+                and not getattr(getattr(self, "manager", None), "is_zen_hidden", False)
+                and (not wd.enabled or not wd.watchdog_timer.isActive())
+            ):
+                wd.start()
+            QTimer.singleShot(60, lambda: desktop_layer.pin_to_desktop(int(self.winId())) if self.isVisible() else None)
+            QTimer.singleShot(220, lambda: desktop_layer.pin_to_desktop(int(self.winId())) if self.isVisible() else None)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            if (
+                self.isMinimized()
+                and getattr(self, "_intended_visible", False)
+                and not getattr(getattr(self, "manager", None), "is_zen_hidden", False)
+            ):
+                self.setWindowState(Qt.WindowState.WindowNoState)
+                self.show()
+                wd = getattr(self, "desktop_watchdog", None)
+                if wd is not None and not self._is_automated_env():
+                    wd.re_bed(force=True)
+        super().changeEvent(event)
 
     def nativeEvent(self, eventType, message):
         try:
@@ -799,6 +845,25 @@ class BaseDesktopWidgetWindow(ResizableWidgetMixin, SnapDragMixin, QWidget):
             elif msg.message == 0x0112:  # SC_MINIMIZE
                 if (msg.wParam & 0xFFF0) == 0xF020:
                     return True, 0
+            elif msg.message == 0x0046:  # WM_WINDOWPOSCHANGING
+                if (
+                    getattr(self, "_intended_visible", False)
+                    and not getattr(getattr(self, "manager", None), "is_zen_hidden", False)
+                    and msg.lParam
+                ):
+                    class _WINDOWPOS(ctypes.Structure):
+                        _fields_ = [
+                            ("hwnd", wintypes.HWND),
+                            ("hwndInsertAfter", wintypes.HWND),
+                            ("x", ctypes.c_int),
+                            ("y", ctypes.c_int),
+                            ("cx", ctypes.c_int),
+                            ("cy", ctypes.c_int),
+                            ("flags", wintypes.UINT),
+                        ]
+                    pos = _WINDOWPOS.from_address(int(msg.lParam))
+                    if pos.flags & 0x0080:  # SWP_HIDEWINDOW
+                        pos.flags = (pos.flags & ~0x0080) | 0x0040  # SWP_SHOWWINDOW
         except Exception:
             pass
         return super().nativeEvent(eventType, message)
@@ -924,6 +989,11 @@ class BaseDesktopWidgetWindow(ResizableWidgetMixin, SnapDragMixin, QWidget):
         self.position_changed.emit(snapped_win_pos.x(), snapped_win_pos.y())
 
     def _cleanup_resources(self):
+        self._intended_visible = False
+        wd = getattr(self, "desktop_watchdog", None)
+        if wd is not None:
+            # 仅停用守护并保留 target_widget 引用，避免小组件关闭后再次 show() 永久丧失守护
+            wd.set_enabled(False)
         self._dragging = False
         self._resizing = False
         if hasattr(self, "_child_dragging"):

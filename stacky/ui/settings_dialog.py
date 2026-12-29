@@ -9,10 +9,11 @@ import shutil
 import threading
 from typing import Optional, Dict, Any, List
 
-from PySide6.QtCore import Qt, QEvent, QTimer, Signal, QRect, QRectF, QSize, QPointF
+from PySide6.QtCore import Qt, QEvent, QTimer, Signal, QRect, QRectF, QSize, QPointF, QUrl
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QDesktopServices,
     QFont,
     QIcon,
     QLinearGradient,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QProgressBar,
     QListWidget,
     QListWidgetItem,
     QStackedWidget,
@@ -38,6 +40,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QFrame,
     QScrollArea,
+    QTextEdit,
     QFileDialog,
     QInputDialog,
     QMessageBox,
@@ -49,6 +52,13 @@ from PySide6.QtWidgets import (
 
 from config_manager import ConfigManager, DEFAULT_CONFIG
 from weather_service import get_weather_service, POPULAR_CITIES, resolve_city_coordinates
+from update_service import (
+    RELEASES_PAGE_URL,
+    get_update_service,
+    is_portable_mode,
+    launch_installer,
+    reveal_downloaded_file,
+)
 from autostart_utils import is_autostart_enabled, set_autostart
 from icon_utils import get_ui_chevron_icon_path, get_default_icon_cache_dir
 from ui_kit import (
@@ -121,7 +131,30 @@ def _draw_nav_glyph(p: QPainter, box: QRectF, kind: str, color: QColor):
         p.drawRoundedRect(QRectF(x0 + 2.4, y0 + 4.4, 13.2, 10.8), 2.2, 2.2)
         p.drawLine(QPointF(x0 + 2.6, y0 + 8.0), QPointF(x0 + 15.4, y0 + 8.0))
         p.drawLine(QPointF(x0 + 7.0, y0 + 11.2), QPointF(x0 + 11.0, y0 + 11.2))
+    elif kind == "update":
+        # 圆环箭头更新图标
+        arc_rect = QRectF(x0 + 3.0, y0 + 3.0, 12.0, 12.0)
+        p.drawArc(arc_rect, 35 * 16, 285 * 16)
+        p.drawLine(QPointF(x0 + 12.8, y0 + 2.6), QPointF(x0 + 14.3, y0 + 5.8))
+        p.drawLine(QPointF(x0 + 14.3, y0 + 5.8), QPointF(x0 + 11.0, y0 + 6.4))
     p.restore()
+
+
+class _ClickableBadgeLabel(QLabel):
+    """可点击的版本胶囊角标，点击直达设置中心「更新」页。"""
+
+    clicked = Signal()
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 def _nav_icon(kind: str, light: bool = False, active: bool = False) -> QIcon:
@@ -158,23 +191,62 @@ def _search_magnifier_icon(light: bool = False) -> QIcon:
     return QIcon(pm)
 
 
+def _resolve_app_icon_path(prefer_ico: bool = False) -> str:
+    """与托盘/主窗口同源查找正式 Stacky 品牌图标路径。"""
+    import sys as _sys
+    fnames = ("app_icon.ico", "app_icon.png") if prefer_ico else ("app_icon.png", "app_icon.ico")
+    proj_dir = os.path.dirname(
+        os.path.abspath(_sys.executable if getattr(_sys, "frozen", False) else __file__)
+    )
+    candidate_dirs = [
+        CACHE_DIR,
+        os.path.join(proj_dir, ".cache_icons"),
+        os.path.join(ROOT, ".cache_icons"),
+    ]
+    seen = set()
+    for d in candidate_dirs:
+        if not d:
+            continue
+        norm_d = os.path.normcase(os.path.abspath(d))
+        if norm_d in seen:
+            continue
+        seen.add(norm_d)
+        for fname in fnames:
+            candidate = os.path.join(d, fname)
+            if os.path.isfile(candidate) and os.path.getsize(candidate) > 500:
+                return candidate
+    return ""
+
+
 def _sidebar_brand_pixmap(size: int = 28) -> QPixmap:
-    """加载或自绘 28x28 高清超椭圆品牌图标。"""
+    """加载或自绘 28x28 高清超椭圆品牌图标（与标题栏/托盘同源）。"""
     dpr = 2.0
     px = int(size * dpr)
-    for fname in ("app_icon.png", "app_icon.ico"):
-        candidate = os.path.join(CACHE_DIR, fname)
-        if os.path.isfile(candidate):
-            src = QPixmap(candidate)
-            if not src.isNull():
-                scaled = src.scaled(
-                    px,
-                    px,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                scaled.setDevicePixelRatio(dpr)
-                return scaled
+    icon_path = _resolve_app_icon_path(prefer_ico=False)
+    if icon_path:
+        src = QPixmap(icon_path)
+        if not src.isNull():
+            scaled = src.scaled(
+                px,
+                px,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            scaled.setDevicePixelRatio(dpr)
+            return scaled
+
+    app_icon = QApplication.windowIcon()
+    if app_icon is not None and not app_icon.isNull():
+        src = app_icon.pixmap(px, px)
+        if not src.isNull():
+            scaled = src.scaled(
+                px,
+                px,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            scaled.setDevicePixelRatio(dpr)
+            return scaled
 
     pm = QPixmap(px, px)
     pm.setDevicePixelRatio(dpr)
@@ -248,15 +320,21 @@ class NavItemDelegate(QStyledItemDelegate):
                 icon.paint(painter, QRect(int(icon_rect.left()), int(icon_rect.top()), 18, 18))
 
         title = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        has_dot = bool(index.data(Qt.ItemDataRole.UserRole + 2))
         weight = QFont.Weight.DemiBold if selected else QFont.Weight.Medium
         painter.setFont(ui_font(13, weight))
         painter.setPen(fg_color)
-        text_rect = QRectF(pill.left() + 38.0, pill.top(), pill.width() - 46.0, pill.height())
+        right_reserve = 62.0 if has_dot else 46.0
+        text_rect = QRectF(pill.left() + 38.0, pill.top(), pill.width() - right_reserve, pill.height())
         painter.drawText(
             text_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             title,
         )
+        if has_dot:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ef4444"))
+            painter.drawEllipse(QPointF(pill.right() - 13.0, pill.center().y()), 3.5, 3.5)
         painter.restore()
 
     def sizeHint(self, option, index):
@@ -534,7 +612,14 @@ class SettingsDialog(CenteredDialog):
     districts_loaded = Signal(list)
     places_found = Signal(list)
 
-    def __init__(self, config_manager: ConfigManager, window_manager=None, initial_tab: int = 0, parent=None):
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        window_manager=None,
+        initial_tab: int = 0,
+        parent=None,
+        auto_check_update: bool = False,
+    ):
         super().__init__(parent)
         self.config_manager = config_manager
         if window_manager is None:
@@ -564,10 +649,8 @@ class SettingsDialog(CenteredDialog):
         )
         self.setFont(ui_font(13))
 
-        app_ico = os.path.join(CACHE_DIR, "app_icon.ico")
-        if not os.path.exists(app_ico):
-            app_ico = os.path.join(CACHE_DIR, "app_icon.png")
-        if os.path.exists(app_ico):
+        app_ico = _resolve_app_icon_path(prefer_ico=True)
+        if app_ico:
             self.setWindowIcon(QIcon(app_ico))
         elif not QApplication.windowIcon().isNull():
             self.setWindowIcon(QApplication.windowIcon())
@@ -586,6 +669,14 @@ class SettingsDialog(CenteredDialog):
         self._syncing_theme_ui: bool = False
         self._theme_swatch_cards: Dict[str, ThemePreviewCard] = {}
         self._search_icon_action: Optional[QAction] = None
+        try:
+            import stacky as _stacky_pkg
+            self._app_version = str(getattr(_stacky_pkg, "__version__", "1.0.6") or "1.0.6").lstrip("vV")
+        except Exception:
+            self._app_version = "1.0.6"
+        self._update_signals_connected: bool = False
+        self._update_latest_info: Optional[Dict[str, Any]] = None
+        self._update_downloaded_path: str = ""
 
         self.setProperty("theme", self.theme)
         self._nav_kinds: List[str] = []
@@ -594,6 +685,10 @@ class SettingsDialog(CenteredDialog):
         self._init_ui(initial_tab)
         self.apply_theme(self.theme)
         self._ui_initialized = True
+        self._connect_update_signals()
+        self._load_initial_update_state()
+        if auto_check_update:
+            QTimer.singleShot(150, self.trigger_update_check)
 
     def showEvent(self, event):
         self._rolled_back = False
@@ -831,6 +926,32 @@ class SettingsDialog(CenteredDialog):
                 font-weight: 500;
                 border-radius: 6px;
                 padding: 2px 7px;
+            }}
+            QLabel#sidebarVersionBadge[hasUpdate="true"] {{
+                background-color: rgba(239, 68, 68, 0.14);
+                color: {"#dc2626" if is_light else "#f87171"};
+                border: 1px solid rgba(239, 68, 68, 0.30);
+            }}
+            QProgressBar#updateProgress {{
+                background-color: {groove_bg};
+                border: none;
+                border-radius: 4px;
+                max-height: 8px;
+                min-height: 8px;
+                text-align: center;
+            }}
+            QProgressBar#updateProgress::chunk {{
+                background-color: {slider_accent};
+                border-radius: 4px;
+            }}
+            QTextEdit#updateNotes {{
+                background-color: {field_bg};
+                color: {fg};
+                border: 1px solid {card_border};
+                border-radius: 8px;
+                padding: 8px 10px;
+                font-family: {UI_FONT_CSS};
+                font-size: 12px;
             }}
             QLineEdit#settingsSearch {{
                 background-color: {search_bg};
@@ -1168,14 +1289,11 @@ class SettingsDialog(CenteredDialog):
         brand_row.addWidget(brand)
         brand_row.addStretch()
 
-        try:
-            import stacky as _stacky_pkg
-            _ver_str = f"v{getattr(_stacky_pkg, '__version__', '1.0.4')}"
-        except Exception:
-            _ver_str = "v1.0.4"
-        ver = QLabel(_ver_str, sidebar_frame)
-        ver.setObjectName("sidebarVersionBadge")
-        brand_row.addWidget(ver)
+        self._ver_badge = _ClickableBadgeLabel(f"v{self._app_version}", sidebar_frame)
+        self._ver_badge.setObjectName("sidebarVersionBadge")
+        self._ver_badge.setToolTip("点击查看版本与检查更新")
+        self._ver_badge.clicked.connect(lambda: self.nav_list.setCurrentRow(5))
+        brand_row.addWidget(self._ver_badge)
         s_box.addLayout(brand_row)
 
         # 34px 圆角搜索框 + 矢量放大镜图标
@@ -1205,6 +1323,7 @@ class SettingsDialog(CenteredDialog):
             ("外观", "主题 · 玻璃 · 显示密度", "appearance"),
             ("小组件", "天气 · 时钟 · 便签 · 搜索", "widgets"),
             ("备份", "配置导入 · 导出 · 恢复", "backup"),
+            ("更新", "检查新版本 · 自动提醒 · 下载", "update"),
         )
         self._nav_kinds = [kind for _, _, kind in nav_meta]
         for title, desc, kind in nav_meta:
@@ -1228,6 +1347,7 @@ class SettingsDialog(CenteredDialog):
         self.stack.addWidget(self._wrap_in_scroll(self._create_appearance_tab()))
         self.stack.addWidget(self._wrap_in_scroll(self._create_weather_tab()))
         self.stack.addWidget(self._wrap_in_scroll(self._create_backup_tab()))
+        self.stack.addWidget(self._wrap_in_scroll(self._create_update_tab()))
         content_box.addWidget(self.stack, stretch=1)
 
         # 3. 底部操作栏（1px 顶部分隔线 + 均衡 84x32 圆角按钮）
@@ -1369,13 +1489,19 @@ class SettingsDialog(CenteredDialog):
             self._preview_appearance_on_desktop(orig_theme, orig_op)
             self._reconcile_file_shelf_runtime(orig_shelf)
 
+    def accept(self):
+        self._disconnect_update_signals()
+        super().accept()
+
     def reject(self):
         """取消未保存的实时预览，恢复上次已保存的卡片、小组件与文件中转站状态。"""
+        self._disconnect_update_signals()
         self._rollback_unsaved_changes()
         super().reject()
 
     def closeEvent(self, event):
         """点击窗口右上角 × 关闭或直接调用 close() 时，确保未保存的实时预览一致回滚。"""
+        self._disconnect_update_signals()
         self._rollback_unsaved_changes()
         super().closeEvent(event)
 
@@ -1590,10 +1716,10 @@ class SettingsDialog(CenteredDialog):
         box.addWidget(title)
 
         # 1. 打开方式卡片
-        mode_card = SettingsCard("启动方式", page)
+        mode_card = SettingsCard("文件夹启动方式", page)
 
         self.rb_double = FlatRadioButton("双击打开", mode_card)
-        self.rb_hybrid = FlatRadioButton("卡片单击、抽屉双击", mode_card)
+        self.rb_hybrid = FlatRadioButton("折叠单击、展开后双击", mode_card)
         self.rb_single = FlatRadioButton("单击打开", mode_card)
 
         curr_mode = self.config_manager.get_open_app_mode()
@@ -1614,7 +1740,7 @@ class SettingsDialog(CenteredDialog):
 
         self.combo_summon_target = QComboBox()
         self.combo_summon_target.addItem("文件夹卡片", "card")
-        self.combo_summon_target.addItem("搜索与抽屉", "drawer")
+        self.combo_summon_target.addItem("展开文件夹与搜索", "drawer")
         target_val = self.config_manager.get("summon_target", "card")
         self.combo_summon_target.setCurrentIndex(1 if target_val == "drawer" else 0)
         summon_card.add_row("呼出目标", "", self.combo_summon_target)
@@ -1665,7 +1791,7 @@ class SettingsDialog(CenteredDialog):
 
         self.chk_everything = ToggleSwitch()
         self.chk_everything.setChecked(self.config_manager.is_everything_enabled())
-        everything_card.add_row("检索本地文件", "在抽屉搜索框内同步检索全盘文件", self.chk_everything)
+        everything_card.add_row("检索本地文件", "在展开文件夹的搜索框内同步检索全盘文件", self.chk_everything)
 
         everything_card.add_divider()
 
@@ -2003,6 +2129,365 @@ class SettingsDialog(CenteredDialog):
         box.addStretch()
         return page
 
+    # ------------------------------------------------------------------
+    # 更新标签页（自动检测、托盘/红点提醒、应用内下载与一键安装）
+    # ------------------------------------------------------------------
+    def _create_update_tab(self) -> QWidget:
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(26, 22, 26, 20)
+        box.setSpacing(14)
+
+        title = QLabel("更新")
+        title.setObjectName("pageTitle")
+        box.addWidget(title)
+
+        desc = QLabel("检查 GitHub Releases 最新版本，支持应用内下载安装包或定位便携版更新包。")
+        desc.setWordWrap(True)
+        desc.setObjectName("rowDesc")
+        box.addWidget(desc)
+
+        card_ver = SettingsCard("版本与更新", page)
+        mode_text = "便携版" if is_portable_mode() else "安装版"
+        self.lbl_update_status = QLabel("尚未检查更新", card_ver)
+        self.lbl_update_status.setObjectName("rowDesc")
+        self.lbl_update_status.setWordWrap(True)
+
+        self.btn_check_update = QPushButton("检查更新", card_ver)
+        self.btn_check_update.setFixedWidth(96)
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_update.clicked.connect(self.trigger_update_check)
+        card_ver.add_row(f"当前版本 v{self._app_version}（{mode_text}）", "自动匹配对应运行形态的发布包", self.btn_check_update)
+        card_ver.add_divider()
+
+        status_wrap = QWidget(card_ver)
+        status_lay = QVBoxLayout(status_wrap)
+        status_lay.setContentsMargins(16, 12, 16, 12)
+        status_lay.setSpacing(8)
+        status_lay.addWidget(self.lbl_update_status)
+
+        self.update_progress_bar = QProgressBar(status_wrap)
+        self.update_progress_bar.setObjectName("updateProgress")
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setValue(0)
+        self.update_progress_bar.setTextVisible(False)
+        self.update_progress_bar.hide()
+        status_lay.addWidget(self.update_progress_bar)
+
+        self.lbl_update_progress = QLabel("", status_wrap)
+        self.lbl_update_progress.setObjectName("rowDesc")
+        self.lbl_update_progress.hide()
+        status_lay.addWidget(self.lbl_update_progress)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(8)
+
+        self.btn_download_update = QPushButton("下载更新", status_wrap)
+        self.btn_download_update.setObjectName("btnPrimary")
+        self.btn_download_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_download_update.clicked.connect(self._on_download_update_clicked)
+        self.btn_download_update.hide()
+        btn_row.addWidget(self.btn_download_update)
+
+        self.btn_ignore_update = QPushButton("忽略此版本", status_wrap)
+        self.btn_ignore_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ignore_update.clicked.connect(self._on_ignore_update_clicked)
+        self.btn_ignore_update.hide()
+        btn_row.addWidget(self.btn_ignore_update)
+
+        self.btn_open_release = QPushButton("查看发布页", status_wrap)
+        self.btn_open_release.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_release.clicked.connect(self._on_open_release_page)
+        btn_row.addWidget(self.btn_open_release)
+
+        btn_row.addStretch()
+        status_lay.addLayout(btn_row)
+        card_ver.box.addWidget(status_wrap)
+        box.addWidget(card_ver)
+
+        self.update_notes_card = SettingsCard("更新说明", page)
+        self.update_notes_edit = QTextEdit(self.update_notes_card)
+        self.update_notes_edit.setObjectName("updateNotes")
+        self.update_notes_edit.setReadOnly(True)
+        self.update_notes_edit.setMinimumHeight(96)
+        self.update_notes_edit.setMaximumHeight(180)
+        notes_wrap = QWidget(self.update_notes_card)
+        notes_lay = QVBoxLayout(notes_wrap)
+        notes_lay.setContentsMargins(16, 12, 16, 14)
+        notes_lay.addWidget(self.update_notes_edit)
+        self.update_notes_card.box.addWidget(notes_wrap)
+        self.update_notes_card.hide()
+        box.addWidget(self.update_notes_card)
+
+        card_pref = SettingsCard("自动检查", page)
+        upd_cfg = self.config_manager.get_update_settings()
+        self.chk_auto_check_update = ToggleSwitch()
+        self.chk_auto_check_update.setChecked(bool(upd_cfg.get("auto_check", True)))
+        card_pref.add_row(
+            "启动时自动检查更新",
+            "每 24 小时后台静默检查一次，发现新版本时通过托盘气泡与红点提醒",
+            self.chk_auto_check_update,
+        )
+        box.addWidget(card_pref)
+
+        box.addStretch()
+        return page
+
+    def _connect_update_signals(self):
+        if self._update_signals_connected:
+            return
+        try:
+            svc = get_update_service()
+            svc.check_finished.connect(self._on_update_check_finished, Qt.ConnectionType.QueuedConnection)
+            svc.download_progress.connect(self._on_update_download_progress, Qt.ConnectionType.QueuedConnection)
+            svc.download_finished.connect(self._on_update_download_finished, Qt.ConnectionType.QueuedConnection)
+            self._update_signals_connected = True
+        except Exception:
+            pass
+
+    def _disconnect_update_signals(self):
+        if not self._update_signals_connected:
+            return
+        self._update_signals_connected = False
+        try:
+            svc = get_update_service()
+            for sig, slot in (
+                (svc.check_finished, self._on_update_check_finished),
+                (svc.download_progress, self._on_update_download_progress),
+                (svc.download_finished, self._on_update_download_finished),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _load_initial_update_state(self):
+        info = None
+        if self.window_manager is not None and isinstance(getattr(self.window_manager, "latest_update_info", None), dict):
+            info = self.window_manager.latest_update_info
+        else:
+            try:
+                svc = get_update_service()
+                if isinstance(svc.last_result, dict):
+                    info = svc.last_result
+            except Exception:
+                pass
+        if isinstance(info, dict):
+            self._apply_update_info(info)
+        else:
+            self._refresh_update_badge()
+
+    def _has_unignored_update(self) -> bool:
+        info = self._update_latest_info
+        if not isinstance(info, dict) or not info.get("ok") or not info.get("has_update"):
+            return False
+        latest = str(info.get("latest_version") or "").strip().lstrip("vV")
+        if not latest:
+            return False
+        ignored = self.config_manager.get_update_settings().get("ignored_version", "").strip().lstrip("vV")
+        return latest != ignored
+
+    def _refresh_update_badge(self):
+        has_upd = self._has_unignored_update()
+        if hasattr(self, "nav_list") and self.nav_list is not None and self.nav_list.count() > 5:
+            upd_item = self.nav_list.item(5)
+            if upd_item is not None:
+                upd_item.setData(Qt.ItemDataRole.UserRole + 2, has_upd)
+            self.nav_list.viewport().update()
+        badge = getattr(self, "_ver_badge", None)
+        if badge is not None:
+            badge.setText(f"v{self._app_version} •" if has_upd else f"v{self._app_version}")
+            badge.setProperty("hasUpdate", has_upd)
+            if has_upd and isinstance(self._update_latest_info, dict):
+                ver = str(self._update_latest_info.get("latest_version") or "").strip().lstrip("vV")
+                badge.setToolTip(f"发现新版本 v{ver}，点击查看与下载")
+            else:
+                badge.setToolTip("点击查看版本与检查更新")
+            badge.style().unpolish(badge)
+            badge.style().polish(badge)
+
+    def _apply_update_info(self, info: Dict[str, Any]):
+        self._update_latest_info = dict(info)
+        if not hasattr(self, "lbl_update_status"):
+            return
+        if not info.get("ok"):
+            self.lbl_update_status.setText(str(info.get("error") or "检查更新失败"))
+            self.btn_download_update.hide()
+            self.btn_ignore_update.hide()
+            self.update_notes_card.hide()
+            self._refresh_update_badge()
+            return
+
+        latest = str(info.get("latest_version") or "").strip().lstrip("vV")
+        if info.get("has_update") and latest:
+            ignored = self.config_manager.get_update_settings().get("ignored_version", "").strip().lstrip("vV")
+            asset = info.get("asset") if isinstance(info.get("asset"), dict) else None
+            if latest == ignored:
+                self.lbl_update_status.setText(f"已忽略新版本 v{latest}（如需升级仍可点击下载）")
+                self.btn_ignore_update.hide()
+            else:
+                self.lbl_update_status.setText(f"发现新版本 v{latest}")
+                self.btn_ignore_update.show()
+
+            svc = get_update_service()
+            if (
+                svc.last_downloaded_version == latest
+                and svc.last_downloaded_path
+                and os.path.isfile(svc.last_downloaded_path)
+            ):
+                self._update_downloaded_path = svc.last_downloaded_path
+                self.btn_download_update.setText("打开下载目录" if info.get("portable") else "立即安装更新")
+                self.btn_download_update.setEnabled(True)
+                self.btn_download_update.show()
+            elif asset is not None:
+                self._update_downloaded_path = ""
+                size_mb = asset.get("size", 0) / (1024 * 1024)
+                size_str = f"（{size_mb:.1f} MB）" if size_mb >= 0.1 else ""
+                self.btn_download_update.setText(f"下载更新{size_str}")
+                self.btn_download_update.setEnabled(True)
+                self.btn_download_update.show()
+            else:
+                self._update_downloaded_path = ""
+                self.btn_download_update.hide()
+
+            body = str(info.get("body") or "").strip()
+            if body:
+                self.update_notes_edit.setPlainText(body)
+                self.update_notes_card.show()
+            else:
+                self.update_notes_card.hide()
+        else:
+            self._update_downloaded_path = ""
+            self.lbl_update_status.setText(f"当前已是最新版本（v{self._app_version}）")
+            self.btn_download_update.hide()
+            self.btn_ignore_update.hide()
+            self.update_notes_card.hide()
+
+        self._refresh_update_badge()
+
+    def trigger_update_check(self):
+        if hasattr(self, "lbl_update_status"):
+            self.lbl_update_status.setText("正在检查更新…")
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setEnabled(False)
+        svc = get_update_service()
+        started = svc.check_async(current_version=self._app_version, manual=True)
+        if not started and not svc.is_checking and hasattr(self, "btn_check_update"):
+            self.btn_check_update.setEnabled(True)
+
+    def _on_update_check_finished(self, result: dict):
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setEnabled(True)
+        if not isinstance(result, dict):
+            return
+        if result.get("ok"):
+            upd_cfg = self.config_manager.get_update_settings()
+            upd_cfg["last_check_ts"] = time.time()
+            self.config_manager.set_update_settings(upd_cfg)
+            if self.window_manager is not None and hasattr(self.window_manager, "set_latest_update_info"):
+                self.window_manager.set_latest_update_info(result)
+        self._apply_update_info(result)
+
+    def _on_download_update_clicked(self):
+        svc = get_update_service()
+        if svc.is_downloading:
+            svc.cancel_download()
+            return
+
+        info = self._update_latest_info or {}
+        if self._update_downloaded_path and os.path.isfile(self._update_downloaded_path):
+            if info.get("portable") or not self._update_downloaded_path.lower().endswith(".exe"):
+                reveal_downloaded_file(self._update_downloaded_path)
+            else:
+                if launch_installer(self._update_downloaded_path):
+                    self.accept()
+                    QTimer.singleShot(250, lambda: QApplication.instance().quit() if QApplication.instance() else None)
+                else:
+                    QMessageBox.warning(self, "启动失败", "无法启动安装程序，请打开下载目录手动运行。")
+            return
+
+        asset = info.get("asset")
+        if not isinstance(asset, dict) or not asset.get("download_url"):
+            self._on_open_release_page()
+            return
+
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setValue(0)
+        self.update_progress_bar.show()
+        self.lbl_update_progress.setText("正在连接下载服务器…")
+        self.lbl_update_progress.show()
+        self.btn_download_update.setText("取消下载")
+        self.btn_check_update.setEnabled(False)
+        svc.download_async(
+            download_url=str(asset["download_url"]),
+            filename=str(asset.get("name") or "stacky-update.bin"),
+            expected_size=int(asset.get("size") or 0),
+            version=str(info.get("latest_version") or ""),
+        )
+
+    def _on_update_download_progress(self, downloaded: int, total: int, speed_bps: float):
+        if total > 0:
+            pct = max(0, min(100, int(downloaded * 100 / total)))
+            self.update_progress_bar.setRange(0, 100)
+            self.update_progress_bar.setValue(pct)
+            self.lbl_update_progress.setText(
+                f"已下载 {downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB（{speed_bps / (1024 * 1024):.2f} MB/s）"
+            )
+        else:
+            self.update_progress_bar.setRange(0, 0)
+            self.lbl_update_progress.setText(
+                f"已下载 {downloaded / (1024 * 1024):.1f} MB（{speed_bps / (1024 * 1024):.2f} MB/s）"
+            )
+
+    def _on_update_download_finished(self, ok: bool, file_path: str, error: str):
+        self.btn_check_update.setEnabled(True)
+        info = self._update_latest_info or {}
+        if ok and file_path:
+            self._update_downloaded_path = file_path
+            self.update_progress_bar.setRange(0, 100)
+            self.update_progress_bar.setValue(100)
+            self.lbl_update_progress.setText(f"下载完成：{os.path.basename(file_path)}")
+            self.btn_download_update.setText("打开下载目录" if info.get("portable") else "立即安装更新")
+            self.btn_download_update.show()
+            return
+
+        self.update_progress_bar.hide()
+        self.lbl_update_progress.setText(str(error or "下载失败"))
+        self.lbl_update_progress.show()
+        asset = info.get("asset") if isinstance(info.get("asset"), dict) else None
+        if asset is not None:
+            size_mb = asset.get("size", 0) / (1024 * 1024)
+            size_str = f"（{size_mb:.1f} MB）" if size_mb >= 0.1 else ""
+            self.btn_download_update.setText(f"下载更新{size_str}")
+        else:
+            self.btn_download_update.hide()
+
+    def _on_ignore_update_clicked(self):
+        info = self._update_latest_info or {}
+        latest = str(info.get("latest_version") or "").strip().lstrip("vV")
+        if not latest:
+            return
+        upd_cfg = self.config_manager.get_update_settings()
+        upd_cfg["ignored_version"] = latest
+        self.config_manager.set_update_settings(upd_cfg)
+        if self.window_manager is not None and hasattr(self.window_manager, "ignore_update_version"):
+            wm_cm = getattr(self.window_manager, "config_manager", None)
+            if wm_cm is self.config_manager:
+                self.window_manager.set_latest_update_info(self.window_manager.latest_update_info)
+            else:
+                self.window_manager.ignore_update_version(latest)
+        self._apply_update_info(info)
+
+    def _on_open_release_page(self):
+        info = self._update_latest_info or {}
+        url = str(info.get("html_url") or RELEASES_PAGE_URL).strip()
+        if not url.lower().startswith("https://"):
+            url = RELEASES_PAGE_URL
+        QDesktopServices.openUrl(QUrl(url))
+
     def _export_config(self):
         desk_dir = os.path.join(os.path.expanduser("~"), "Desktop")
         try:
@@ -2223,7 +2708,14 @@ class SettingsDialog(CenteredDialog):
             ev_cfg = self.config_manager.get_everything_config()
             if hasattr(self, "chk_home_cards"):
                 hc_cfg = self.config_manager.get_home_cards_config()
-                self.chk_home_cards.setChecked(bool(hc_cfg.get("enabled", True)))
+                hc_enabled = bool(hc_cfg.get("enabled", True))
+                self.chk_home_cards.setChecked(hc_enabled)
+                if hasattr(self, "combo_home_cards_open_mode"):
+                    hc_mode_idx = self.combo_home_cards_open_mode.findData(
+                        self.config_manager.get_home_cards_open_mode()
+                    )
+                    self.combo_home_cards_open_mode.setCurrentIndex(max(0, hc_mode_idx))
+                    self.combo_home_cards_open_mode.setEnabled(hc_enabled)
                 if hasattr(self, "chk_taskbar_battery"):
                     self.chk_taskbar_battery.setChecked(bool(hc_cfg.get("taskbar_battery_enabled", True)))
                 if hasattr(self, "chk_standalone_battery"):
@@ -2232,6 +2724,9 @@ class SettingsDialog(CenteredDialog):
                 self.chk_everything_widget.setChecked(bool(ev_cfg.get("enabled", True)))
             if hasattr(self, "combo_everything_size"):
                 self.combo_everything_size.setCurrentIndex(1 if ev_cfg.get("size") == "2x1" else 0)
+            if hasattr(self, "chk_auto_check_update"):
+                upd_cfg = self.config_manager.get_update_settings()
+                self.chk_auto_check_update.setChecked(bool(upd_cfg.get("auto_check", True)))
         finally:
             self._reloading_ui = False
 
@@ -2375,11 +2870,28 @@ class SettingsDialog(CenteredDialog):
 
         hc_card.add_divider()
 
+        self.combo_home_cards_open_mode = QComboBox()
+        self.combo_home_cards_open_mode.addItem("双击打开", "double")
+        self.combo_home_cards_open_mode.addItem("单击打开", "single")
+        hc_mode_idx = self.combo_home_cards_open_mode.findData(
+            self.config_manager.get_home_cards_open_mode()
+        )
+        self.combo_home_cards_open_mode.setCurrentIndex(max(0, hc_mode_idx))
+        self.combo_home_cards_open_mode.setEnabled(self.chk_home_cards.isChecked())
+        self.chk_home_cards.toggled.connect(self.combo_home_cards_open_mode.setEnabled)
+        hc_card.add_row(
+            "推荐应用打开方式",
+            "独立控制推荐卡片内应用的启动方式，不受文件夹设置影响",
+            self.combo_home_cards_open_mode,
+        )
+
+        hc_card.add_divider()
+
         self.chk_taskbar_battery = ToggleSwitch()
         self.chk_taskbar_battery.setChecked(bool(hc_cfg.get("taskbar_battery_enabled", True)))
         hc_card.add_row(
             "任务栏外设电量条",
-            "无兼容外设时自动隐藏；支持全品牌蓝牙 · 罗技 2.4G · Akko / ATK / VXE / VGN / 迈从 / 猛犸等",
+            "支持标准蓝牙及部分 2.4G 外设（罗技等），无兼容设备时自动隐藏",
             self.chk_taskbar_battery,
         )
 
@@ -3187,19 +3699,55 @@ class SettingsDialog(CenteredDialog):
             hc_on = self.chk_home_cards.isChecked()
             tb_on = self.chk_taskbar_battery.isChecked() if hasattr(self, "chk_taskbar_battery") else True
             sb_on = self.chk_standalone_battery.isChecked() if hasattr(self, "chk_standalone_battery") else False
+            has_hc_mode = hasattr(self, "combo_home_cards_open_mode")
+            hc_open_mode = self.combo_home_cards_open_mode.currentData() if has_hc_mode else None
             if self.window_manager is not None:
-                if hasattr(self.window_manager, "set_home_cards_enabled"):
+                hc_cfg = self.config_manager.get_home_cards_config()
+                has_set_hc = hasattr(self.window_manager, "set_home_cards_enabled")
+                has_set_tb = hasattr(self.window_manager, "set_taskbar_battery_enabled")
+                has_set_sb = hasattr(self.window_manager, "set_standalone_battery_enabled")
+                if has_set_hc:
+                    hc_cfg["enabled"] = hc_on
+                if has_set_tb:
+                    hc_cfg["taskbar_battery_enabled"] = tb_on
+                if has_set_sb:
+                    hc_cfg["standalone_battery"] = sb_on
+                self.config_manager.set_home_cards_config(hc_cfg, auto_save=False)
+                if has_hc_mode:
+                    self.config_manager.set_home_cards_open_mode(hc_open_mode, auto_save=False)
+                wm_cm = getattr(self.window_manager, "config_manager", None)
+                if (
+                    wm_cm is not None
+                    and wm_cm is not self.config_manager
+                    and hasattr(wm_cm, "get_home_cards_config")
+                    and hasattr(wm_cm, "set_home_cards_config")
+                ):
+                    wm_hc = wm_cm.get_home_cards_config()
+                    if has_set_hc:
+                        wm_hc["enabled"] = hc_on
+                    if has_set_tb:
+                        wm_hc["taskbar_battery_enabled"] = tb_on
+                    if has_set_sb:
+                        wm_hc["standalone_battery"] = sb_on
+                    if has_hc_mode:
+                        wm_hc["open_mode"] = self.config_manager.get_home_cards_open_mode()
+                    wm_cm.set_home_cards_config(wm_hc, auto_save=False)
+                if has_set_hc:
                     self.window_manager.set_home_cards_enabled(hc_on)
-                if hasattr(self.window_manager, "set_taskbar_battery_enabled"):
+                if has_set_tb:
                     self.window_manager.set_taskbar_battery_enabled(tb_on)
-                if hasattr(self.window_manager, "set_standalone_battery_enabled"):
+                if has_set_sb:
                     self.window_manager.set_standalone_battery_enabled(sb_on)
+                if has_hc_mode:
+                    self.config_manager.set_home_cards_open_mode(hc_open_mode)
             else:
                 hc_cfg = self.config_manager.get_home_cards_config()
                 hc_cfg["enabled"] = hc_on
                 hc_cfg["taskbar_battery_enabled"] = tb_on
                 hc_cfg["standalone_battery"] = sb_on
-                self.config_manager.set_home_cards_config(hc_cfg)
+                self.config_manager.set_home_cards_config(hc_cfg, auto_save=not has_hc_mode)
+                if has_hc_mode:
+                    self.config_manager.set_home_cards_open_mode(hc_open_mode)
 
         if hasattr(self, "chk_everything_widget"):
             ev_cfg = self.config_manager.get_everything_config()
@@ -3218,6 +3766,11 @@ class SettingsDialog(CenteredDialog):
                 shelf_cfg["hide_in_fullscreen"] = self.chk_shelf_hide_fullscreen.isChecked()
             self.config_manager.set_file_shelf_config(shelf_cfg)
             self._initial_file_shelf_enabled = bool(shelf_cfg["enabled"])
+
+        if hasattr(self, "chk_auto_check_update"):
+            upd_cfg = self.config_manager.get_update_settings()
+            upd_cfg["auto_check"] = self.chk_auto_check_update.isChecked()
+            self.config_manager.set_update_settings(upd_cfg, auto_save=False)
 
         # 9. 先标记当前窗口状态已持久化（避免任何运行态同步异常误触发 closeEvent 回滚），再广播热生效
         self._saved_once = True

@@ -58,8 +58,23 @@ Windows 10 / 11 桌面视窗矩阵与应用启动台。把常用应用、文件�
 | 媒体播放 | 读取系统媒体会话，显示封面、曲目、歌词与进度，可控制播放 |
 | 桌面搜索 | 桌面常驻搜索栏，接入 Everything 做全盘文件即时检索 |
 | 文件中转站 | 拖入临时收集，拖出到其他应用；移除记录不删除原文件 |
+| 推荐卡片 | 展示近 7 天常用应用与外设电量双页堆叠卡，支持独立切换单击 / 双击启动 |
+| 任务栏外设电量条 | 在任务栏右侧轻量展示无线外设实时电量，无兼容设备时自动隐藏，支持拆分独立电量卡 |
 
 小组件与卡片共用同一套网格、吸附、多屏钳位、缩放和右键菜单。
+
+#### 外设电量支持范围
+
+外设电量检测基于 Windows 原生蓝牙接口与 HID 协议实现，无兼容设备时自动隐藏，不驻留后台驱动：
+
+| 连接方式 / 协议 | 覆盖范围 | 说明 |
+|---|---|---|
+| 标准蓝牙外设 | 通用（不限品牌） | 支持所有通过 Windows 标准蓝牙电池服务上报电量的耳机、鼠标、键盘、手柄与手写笔 |
+| 罗技 2.4G（HID++ 2.0） | 多数 Lightspeed / Bolt / Unifying 鼠键 | 基于 `VID 0x046D` 协议读取（兼容 `0x1004` 与 `0x1000`），暂支持接收器前 2 个设备槽位，不含早期 HID++ 1.0 设备 |
+| 2.4G 公版鼠标方案（17B HID） | 部分 ATK / VXE / VGN 同方案 2.4G 鼠标 | 匹配 `VID 0x373B / 0x3554`（`UsagePage 0xFF02`），不覆盖换用其他主控或新协议的型号 |
+| 特定 2.4G 私有协议（实验性） | 部分同方案 2.4G 键盘、耳机与无线麦克风 | 仅针对已验证的特定芯片方案（`VID 0x38EE / PID 0x0000` 键盘、`VID 0x291D` C-Media 耳机、`VID 0x3547` 无线麦克风），不保证同品牌其他型号兼容 |
+
+> 其余品牌 2.4G 私有协议暂未内置（设备切换至标准蓝牙模式连接即可直接读取）；如需补充适配，欢迎在 [Issues](../../issues) 中提交设备型号与协议信息。
 
 ### 外观
 
@@ -74,6 +89,7 @@ Windows 10 / 11 桌面视窗矩阵与应用启动台。把常用应用、文件�
 - 按用户安装，无需管理员权限，不触发 UAC
 - 覆盖安装先发送 `--quit` 指令通知旧实例优雅退出，若底层运行时 DLL 仍被外部进程占用则通过 NTFS 原位重命名避让，无需强行关闭其他软件
 - 覆盖安装保留 `config.json` 与所有物理分类；配置写入采用原子替换并自动维护 `.bak` 副本，异常断电可自动恢复
+- **应用内检查与下载更新**：设置 → 更新，支持启动自动静默检查新版本、系统托盘气泡与红点提醒，以及按安装版 / 便携版自动匹配下载并一键启动安装
 - 提供安装版与绿色便携版两种分发形式；便携版内置 `portable.flag`，配置与缓存自包含在解压目录内
 - **配置导入 / 导出**：设置 → 备份，可把卡片、布局、主题与组件位置导出为 `config.json` 备份；导入前自动保存当前配置
 
@@ -127,12 +143,12 @@ Windows 10 / 11 桌面视窗矩阵与应用启动台。把常用应用、文件�
 
 | 文件 | 说明 |
 |---|---|
-| `Stacky-1.0.6-beta-Setup-x64.exe` | 安装版，按用户安装，自动创建开始菜单与桌面快捷方式 |
-| `Stacky-1.0.6-beta-Portable-x64.zip` | 绿色便携版（内置 `portable.flag`），解压后运行 `BigFolderLauncher.exe`，配置与缓存保存在程序同级目录 |
+| `Stacky-1.0.6-Setup-x64.exe` | 安装版，按用户安装，自动创建开始菜单与桌面快捷方式 |
+| `Stacky-1.0.6-Portable-x64.zip` | 绿色便携版（内置 `portable.flag`），解压后运行 `Stacky.exe`，配置与缓存保存在程序同级目录 |
 
 安装版首次启动会在 `%APPDATA%\Stacky` 生成默认配置，在 `%LOCALAPPDATA%\Stacky` 建立图标缓存；启用物理分类后，会在 `%USERPROFILE%\Stacky` 下按需建立目录。
 
-支持常用命令行参数：`BigFolderLauncher.exe --quit`（优雅退出运行实例）、`--toggle`（切换抽屉）、`--zen`（切换禅模式）。
+支持常用命令行参数：`Stacky.exe --quit`（优雅退出运行实例）、`--toggle`（切换抽屉）、`--zen`（切换禅模式）。
 
 ## 从源码运行
 
@@ -155,10 +171,10 @@ stacky/
   core/                  主窗口、配置、存储、桌面图层、网格、分页
   widgets/               桌面卡片、抽屉、文件中转站与各类小组件
   media/                 系统媒体会话、播放位置控制
-  services/              天气、文件索引 IPC
+  services/              天气、文件索引 IPC、应用内更新
   ui/                    通用控件、图标提取、亚克力、设置与网页对话框
   utils/                 搜索、快捷方式、自启、资产迁移
-BigFolderLauncher.spec   PyInstaller 打包配置
+Stacky.spec               PyInstaller 打包配置
 installer.iss            Inno Setup 安装脚本
 requirements.txt         运行依赖
 ```
@@ -198,10 +214,10 @@ from stacky.ui.icon_utils import get_app_icon_pixmap
 
 ```bash
 pip install -r requirements.txt pyinstaller
-pyinstaller BigFolderLauncher.spec
+pyinstaller Stacky.spec
 ```
 
-产物在 `dist/BigFolderLauncher/`。生成安装包还需要 Inno Setup 6：
+产物在 `dist/Stacky/`。生成安装包还需要 Inno Setup 6：
 
 ```bash
 iscc installer.iss

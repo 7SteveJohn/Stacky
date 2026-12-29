@@ -14,7 +14,7 @@ from ctypes import wintypes
 from typing import Tuple, Optional, Dict
 
 from PySide6.QtCore import QObject, Signal, QTimer, Qt
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QWidget, QApplication, QLineEdit, QTextEdit, QPlainTextEdit
 
 # Win32 Constants
 HWND_TOP = 0
@@ -87,6 +87,8 @@ if user32:
     user32.SetWindowPos.restype = wintypes.BOOL
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.restype = ctypes.c_int
 
@@ -557,32 +559,33 @@ class DesktopWatchdog(QObject):
     rebedded = Signal()
     elevation_changed = Signal(bool)
 
-    def __init__(self, target_widget: QWidget, check_interval_ms: int = 2500, parent: Optional[QObject] = None):
+    def __init__(self, target_widget: QWidget, check_interval_ms: int = 2500, parent: Optional[QObject] = None, auto_start: bool = True):
         super().__init__(parent)
         self.target_widget = target_widget
         self.check_interval_ms = check_interval_ms
 
-        self.enabled = True
+        self.enabled = bool(auto_start)
         self.is_elevated = False
         self.is_summon_elevated = False
         self.active_lease_reason = ""
         self.shell_defview_hwnd = 0
         self.shell_progman_hwnd = 0
         self._last_pinned_anchor = 0
+        self._in_rebed = False
 
         # Lease Timer for temporary elevation
         self.lease_timer = QTimer(self)
         self.lease_timer.setSingleShot(True)
         self.lease_timer.timeout.connect(self._on_lease_expired)
 
-        # Health Watchdog Timer (auto-starts immediately to guarantee permanent desktop presence)
+        # Health Watchdog Timer (auto-starts immediately when auto_start=True)
         self.watchdog_timer = QTimer(self)
         self.watchdog_timer.setInterval(self.check_interval_ms)
         self.watchdog_timer.timeout.connect(self.check_health)
-        self.watchdog_timer.start()
-
-        # Register with process-wide shared WinEventHook hub (1 hook per process instead of N)
-        _FOREGROUND_HOOK_HUB.register(self)
+        if auto_start:
+            self.watchdog_timer.start()
+            # Register with process-wide shared WinEventHook hub (1 hook per process instead of N)
+            _FOREGROUND_HOOK_HUB.register(self)
 
         self._refresh_shell_handles()
 
@@ -669,9 +672,10 @@ class DesktopWatchdog(QObject):
 
     def start(self):
         """Starts the watchdog."""
-        if self.target_widget is not None:
-            self.enabled = True
-            _FOREGROUND_HOOK_HUB.register(self)
+        if self.target_widget is None:
+            return
+        self.enabled = True
+        _FOREGROUND_HOOK_HUB.register(self)
         if not self.watchdog_timer.isActive():
             self.watchdog_timer.start()
         self.re_bed()
@@ -685,9 +689,18 @@ class DesktopWatchdog(QObject):
         self.target_widget = None
 
     def set_enabled(self, enabled: bool):
-        self.enabled = enabled
-        if not enabled:
-            self.release_temporary_raise(immediate=True)
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.watchdog_timer.stop()
+            self.lease_timer.stop()
+            self.is_elevated = False
+            self.is_summon_elevated = False
+            self.active_lease_reason = ""
+            _FOREGROUND_HOOK_HUB.unregister(self)
+        elif self.target_widget is not None:
+            _FOREGROUND_HOOK_HUB.register(self)
+            if not self.watchdog_timer.isActive():
+                self.watchdog_timer.start()
 
     def _refresh_shell_handles(self):
         defview, progman = find_desktop_shell_window()
@@ -695,7 +708,13 @@ class DesktopWatchdog(QObject):
         self.shell_progman_hwnd = progman
 
     def get_anchor_hwnd(self) -> int:
-        if not self.shell_defview_hwnd:
+        need_refresh = not self.shell_defview_hwnd
+        if not need_refresh and user32 and hasattr(user32, "IsWindow"):
+            try:
+                need_refresh = not bool(user32.IsWindow(self.shell_defview_hwnd))
+            except Exception:
+                pass
+        if need_refresh:
             self._refresh_shell_handles()
         return self.shell_defview_hwnd or self.shell_progman_hwnd
 
@@ -706,6 +725,12 @@ class DesktopWatchdog(QObject):
         """
         if not self.target_widget or not user32:
             return False
+        if getattr(self, "_in_rebed", False):
+            return False
+        if not getattr(self.target_widget, "_intended_visible", True):
+            return False
+        if getattr(getattr(self.target_widget, "manager", None), "is_zen_hidden", False):
+            return False
 
         # Throttle re-bed calls to avoid high frequency thrashing unless forced or recovering from elevation
         import time as _t
@@ -715,34 +740,55 @@ class DesktopWatchdog(QObject):
                 return True
         self._last_rebed_time = now
 
+        self._in_rebed = True
         try:
-            hwnd = int(self.target_widget.winId())
-        except Exception:
-            return False
+            try:
+                hwnd = int(self.target_widget.winId())
+            except Exception:
+                return False
 
-        if not hwnd:
-            return False
+            if not hwnd:
+                return False
 
-        # If minimized (e.g. from an aggressive Win+M / Win+D broadcast), restore state
-        if self.target_widget.isMinimized():
-            self.target_widget.setWindowState(Qt.WindowState.WindowNoState)
-            self.target_widget.show()
+            # If minimized (e.g. from an aggressive Win+M / Win+D broadcast), restore state
+            if self.target_widget.isMinimized():
+                self.target_widget.setWindowState(Qt.WindowState.WindowNoState)
+                self.target_widget.show()
+            elif not self.target_widget.isVisible() and getattr(self.target_widget, "_intended_visible", False):
+                self.target_widget.show()
 
-        if hasattr(self.target_widget, "is_drawer_open") and not self.target_widget.is_drawer_open():
-            if hasattr(self.target_widget, "card") and not self.target_widget.card.isVisible():
-                self.target_widget.card.show()
-            if hasattr(self.target_widget, "update_title_visibility"):
-                self.target_widget.update_title_visibility()
+            if hasattr(self.target_widget, "is_drawer_open") and not self.target_widget.is_drawer_open():
+                if not getattr(getattr(self.target_widget, "manager", None), "is_zen_hidden", False):
+                    if getattr(self.target_widget, "_hidden_for_drawer", False) and hasattr(self.target_widget, "_set_hidden_for_drawer"):
+                        self.target_widget._set_hidden_for_drawer(False)
+                    card = getattr(self.target_widget, "card", None)
+                    if card is not None:
+                        if card.graphicsEffect() is not None:
+                            card.setGraphicsEffect(None)
+                        if not card.isVisible():
+                            card.show()
+                    if hasattr(self.target_widget, "update_title_visibility"):
+                        self.target_widget.update_title_visibility()
+            else:
+                card = getattr(self.target_widget, "card", None)
+                if card is not None and not hasattr(self.target_widget, "is_drawer_open"):
+                    if card.graphicsEffect() is not None:
+                        card.setGraphicsEffect(None)
+                    if not card.isVisible():
+                        card.show()
 
-        anchor = self.get_anchor_hwnd()
-        success = pin_to_desktop(hwnd, anchor)
-        self._last_pinned_anchor = anchor
+            self._refresh_shell_handles()
+            anchor = self.shell_defview_hwnd or self.shell_progman_hwnd
+            success = pin_to_desktop(hwnd, anchor)
+            self._last_pinned_anchor = anchor
 
-        self.is_elevated = False
-        self.is_summon_elevated = False
-        self.active_lease_reason = ""
-        self.rebedded.emit()
-        return success
+            self.is_elevated = False
+            self.is_summon_elevated = False
+            self.active_lease_reason = ""
+            self.rebedded.emit()
+            return success
+        finally:
+            self._in_rebed = False
 
     def acquire_summon_elevation(self):
         """
@@ -763,6 +809,10 @@ class DesktopWatchdog(QObject):
         self.is_elevated = True
         self.is_summon_elevated = True
         self.active_lease_reason = "summon"
+
+        # 临时脱离 SHELLDLL_DefView owner 组，避免提权单卡时 Windows 连带拉起整桌同 owner 窗口；
+        # 收起时 release_summon_elevation() -> re_bed() -> pin_to_desktop() 会自动重新挂回。
+        set_window_long_ptr(hwnd, GWLP_HWNDPARENT, 0)
 
         user32.SetWindowPos(
             hwnd,
@@ -872,11 +922,26 @@ class DesktopWatchdog(QObject):
         """
         if not self.enabled or not self.target_widget or not user32:
             return
+        if not getattr(self.target_widget, "_intended_visible", True):
+            return
+        if getattr(getattr(self.target_widget, "manager", None), "is_zen_hidden", False):
+            return
 
         # 鼠标左键处于按下状态（用户正在拖拽窗口、选区或操作交互），绝对不干扰 Z-Order，杜绝掉帧卡顿
         try:
             if user32.GetAsyncKeyState(0x01) & 0x8000:
                 return
+        except Exception:
+            pass
+
+        # 键盘输入焦点保护：避免打断 Everything 搜索框或便签文本输入
+        try:
+            if self.target_widget.isActiveWindow():
+                app_inst = QApplication.instance()
+                fw = app_inst.focusWidget() if app_inst is not None else None
+                if fw is not None and (fw is self.target_widget or self.target_widget.isAncestorOf(fw)):
+                    if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                        return
         except Exception:
             pass
 
@@ -916,7 +981,8 @@ class DesktopWatchdog(QObject):
             return
 
         # Check visibility
-        if not user32.IsWindowVisible(hwnd) and self.target_widget.isVisible():
+        intended = bool(getattr(self.target_widget, "_intended_visible", self.target_widget.isVisible()))
+        if not user32.IsWindowVisible(hwnd) and intended:
             self.re_bed()
             return
 
@@ -926,13 +992,20 @@ class DesktopWatchdog(QObject):
             self.re_bed()
             return
 
+        # Check desktop owner handle (e.g. Wallpaper Engine / Explorer rebuilt SHELLDLL_DefView)
+        current_anchor = self.get_anchor_hwnd()
+        if current_anchor and hasattr(user32, "GetWindow"):
+            owner = user32.GetWindow(hwnd, GW_OWNER)
+            if owner != current_anchor:
+                self.re_bed()
+                return
+
         # Check desktop bedding in Z-order (re-bed only if a foreign app sits beneath)
         if not is_window_bedded_at_desktop_layer(hwnd):
             self.re_bed()
             return
 
         # Check desktop shell handle (e.g. Explorer restart)
-        current_anchor = self.get_anchor_hwnd()
         if self._last_pinned_anchor and current_anchor != self._last_pinned_anchor:
             self.re_bed()
             return
@@ -974,6 +1047,44 @@ def _release_iunknown(punk):
             release_fn(punk)
         except Exception:
             pass
+
+
+def is_point_on_desktop_surface(pt_x: int, pt_y: int) -> bool:
+    """判断屏幕坐标是否落在 Windows 桌面层（包含空白壁纸与桌面图标区域），不做跨进程 IAccessible 检测。"""
+    if not user32:
+        return False
+    try:
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        if vw <= 0 or vh <= 0:
+            vx, vy = 0, 0
+            vw = user32.GetSystemMetrics(0)
+            vh = user32.GetSystemMetrics(1)
+        if pt_x < vx or pt_y < vy or pt_x >= vx + vw or pt_y >= vy + vh:
+            return False
+
+        hwnd = user32.WindowFromPoint(POINT(pt_x, pt_y))
+        if not hwnd:
+            return False
+
+        defview, _progman = find_desktop_shell_window()
+        if not defview:
+            return False
+
+        buf = (wintypes.WCHAR * 256)()
+        user32.GetClassNameW(hwnd, buf, 256)
+        cls_name = buf.value
+        if cls_name in ("Progman", "WorkerW", "SHELLDLL_DefView"):
+            return True
+        if cls_name == "SysListView32":
+            parent = user32.GetParent(hwnd)
+            if parent == defview or user32.FindWindowExW(defview, 0, "SysListView32", None) == hwnd:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def is_point_on_desktop_blank(pt_x: int, pt_y: int) -> bool:

@@ -1,17 +1,31 @@
 import os
 import re
+import sys
+import math
+import time
 import subprocess
 import ctypes
 from contextlib import contextmanager
 from ctypes import wintypes
 from typing import Dict, Any, List, Optional, Tuple
 
+if sys.platform == "win32":
+    try:
+        _u32_fd = ctypes.windll.user32
+        _u32_fd.GetForegroundWindow.restype = wintypes.HWND
+        _u32_fd.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        _u32_fd.GetWindowThreadProcessId.restype = wintypes.DWORD
+        _u32_fd.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+        _u32_fd.GetClassNameW.restype = ctypes.c_int
+    except Exception:
+        pass
+
 from PySide6.QtCore import (
-    Qt, QPoint, QPointF, QRect, QRectF, QSize, Signal, QEvent, QVariantAnimation, QEasingCurve, QTimer, QUrl, QMimeData
+    Qt, QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Signal, QEvent, QVariantAnimation, QEasingCurve, QTimer, QUrl, QMimeData
 )
 from PySide6.QtGui import (
     QPainter, QColor, QFont, QPen, QLinearGradient, QRadialGradient,
-    QPainterPath, QPixmap, QKeyEvent, QCursor, QFontMetrics, QDrag, QPalette
+    QPainterPath, QPixmap, QKeyEvent, QCursor, QFontMetrics, QDrag, QPalette, QRegion, QResizeEvent
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -33,7 +47,8 @@ from search_utils import (
 )
 from widgets import (
     run_as_admin, show_file_properties, safe_launch_target,
-    _get_menu_qss, _is_admin_target, _paint_admin_shield, _is_drag_cancelled_by_user
+    _get_menu_qss, _is_admin_target, _paint_admin_shield, _is_drag_cancelled_by_user,
+    _morph_item_key
 )
 from web_dialog import AddWebBookmarkDialog
 from ui_kit import theme_pick
@@ -372,6 +387,7 @@ class MobileExpandedItemWidget(QWidget):
 
         self.scale_factor: float = 1.0
         self.glow_alpha: float = 0.0
+        self._suppress_icon_paint: bool = False
 
         self.scale_anim = QVariantAnimation(self)
         self.scale_anim.valueChanged.connect(self._on_scale_anim_tick)
@@ -387,6 +403,34 @@ class MobileExpandedItemWidget(QWidget):
         name = self.item_data.get("name", "")
         path = self.item_data.get("path", "")
         self.setToolTip(_clean_item_tooltip(name, path))
+
+    def get_icon_local_rect(self) -> QRectF:
+        """返回与 paintEvent 完全一致的图标本地矩形（未缩放态），用于共享元素连贯飞行配对。"""
+        w = float(self.width())
+        h = float(self.height())
+        disp_mode = getattr(self, "display_mode", "classic")
+        if disp_mode == "large_icon":
+            base_icon_sz = min(62.0, w - 6.0)
+            cx = w / 2.0
+            cy = h / 2.0
+        elif disp_mode == "two_line":
+            base_icon_sz = min(44.0, w - 6.0)
+            cx = w / 2.0
+            cy = 6.0 + base_icon_sz / 2.0
+        else:
+            base_icon_sz = min(52.0, w - 6.0)
+            cx = w / 2.0
+            cy = 8.0 + base_icon_sz / 2.0
+
+        pix = self._cached_pixmap
+        draw_w = draw_h = max(16.0, base_icon_sz)
+        if pix and not pix.isNull():
+            pw, ph = float(pix.width()), float(pix.height())
+            if pw > 0.0 and ph > 0.0:
+                ratio = min(base_icon_sz / pw, base_icon_sz / ph)
+                draw_w = pw * ratio
+                draw_h = ph * ratio
+        return QRectF(cx - draw_w / 2.0, cy - draw_h / 2.0, draw_w, draw_h)
 
     def _animate_scale(self, target: float, duration: int, easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic):
         self.scale_anim.stop()
@@ -494,10 +538,14 @@ class MobileExpandedItemWidget(QWidget):
             "item_data": self.item_data,
             "drag_token": drag_token
         }
+        from storage_manager import resolve_desktop_ref_target
+        desktop_ref_target = resolve_desktop_ref_target(real_path) if (real_path and os.path.exists(real_path)) else ""
+        external_drag_path = desktop_ref_target or real_path
+
         mime.setData(STACKY_ITEM_MIME, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         mime.setData("application/x-bigfolder-drawer-item", str(getattr(self, "grid_index", 0)).encode("utf-8"))
-        if real_path and os.path.exists(real_path):
-            mime.setUrls([QUrl.fromLocalFile(os.path.abspath(real_path))])
+        if external_drag_path and os.path.exists(external_drag_path):
+            mime.setUrls([QUrl.fromLocalFile(os.path.abspath(external_drag_path))])
         drag.setMimeData(mime)
 
         custom_icon = self.item_data.get("custom_icon", "")
@@ -532,9 +580,33 @@ class MobileExpandedItemWidget(QWidget):
         if not was_internal:
             if action == Qt.DropAction.IgnoreAction and _is_drag_cancelled_by_user():
                 return
-            # 外部目标已自行处理拖放，这里绝不再搬动源文件：抢在目标读取路径
-            # 之前把文件移回桌面会破坏它的语义，还会凭空多出桌面图标。
-            # 「移到桌面」改由右键菜单显式触发。
+            # 若是指向桌面已有原文件的引用 .lnk 且直接拽到桌面（或抽屉遮罩外围桌面投影区）：
+            # 外部 URL 已传原文件本体避免桌面产生重复 .lnk；此处同步移除文件夹内的冗余引用。
+            if desktop_ref_target and not _is_drag_cancelled_by_user():
+                try:
+                    import desktop_layer
+                    pt = QCursor.pos()
+                    on_desktop = desktop_layer.is_point_on_desktop_surface(pt.x(), pt.y())
+                    if not on_desktop and overlay is not None and hasattr(overlay, "sheet") and overlay.sheet is not None:
+                        local_pt = overlay.mapFromGlobal(pt)
+                        if overlay.rect().contains(local_pt) and not overlay.sheet.geometry().contains(local_pt):
+                            hwnd_hit = 0
+                            try:
+                                if desktop_layer.user32:
+                                    hwnd_hit = int(desktop_layer.user32.WindowFromPoint(desktop_layer.POINT(pt.x(), pt.y())) or 0)
+                            except Exception:
+                                hwnd_hit = 0
+                            try:
+                                overlay_hwnd = int(overlay.winId())
+                            except Exception:
+                                overlay_hwnd = -1
+                            if hwnd_hit == overlay_hwnd:
+                                on_desktop = True
+                    if on_desktop:
+                        self.request_move_to_desktop.emit(self.item_data)
+                except Exception:
+                    pass
+            # 其他外部目标已自行处理拖放，这里绝不再搬动源文件。
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -592,43 +664,45 @@ class MobileExpandedItemWidget(QWidget):
         sy = cy - eff_sz / 2.0
 
         # Ambient diffuse soft shadow under squircle icon (sub-pixel floating-point QRectF)
-        base_alpha = int((14 if is_light else 24) + (10 if is_light else 16) * self.glow_alpha)
-        for s_inset, s_dy, s_a in [(0.0, 3.0, int(base_alpha * 0.25)), (1.0, 2.0, int(base_alpha * 0.45)), (2.0, 1.0, base_alpha)]:
-            s_rect = QRectF(sx + s_inset, sy + s_dy, eff_sz - s_inset * 2.0, eff_sz - s_inset * 2.0)
-            s_path = create_squircle_path(s_rect, eff_sz * 0.22)
-            painter.fillPath(s_path, QColor(15, 23, 42, s_a) if is_light else QColor(0, 0, 0, s_a))
-
+        suppress_icon = bool(getattr(self, "_suppress_icon_paint", False))
         path_str = self.item_data.get("path", "")
         name = self.item_data.get("name", "")
-        if self._cached_pixmap is None or self._cached_pixmap.isNull():
-            custom_icon = self.item_data.get("custom_icon", "")
-            self._cached_pixmap = get_app_icon_pixmap(path_str, name, target_size=128, custom_icon_path=custom_icon)
-        pix = self._cached_pixmap
-        draw_w = draw_h = base_icon_sz
-        if pix and not pix.isNull():
-            pw, ph = float(pix.width()), float(pix.height())
-            if pw > 0 and ph > 0:
-                ratio = min(base_icon_sz / pw, base_icon_sz / ph)
-                draw_w = pw * ratio
-                draw_h = ph * ratio
-            painter.save()
-            painter.translate(cx, cy)
-            painter.scale(self.scale_factor, self.scale_factor)
-            painter.drawPixmap(
-                QRectF(-draw_w / 2.0, -draw_h / 2.0, draw_w, draw_h),
-                pix,
-                QRectF(pix.rect()),
-            )
-            painter.restore()
+        if not suppress_icon:
+            base_alpha = int((14 if is_light else 24) + (10 if is_light else 16) * self.glow_alpha)
+            for s_inset, s_dy, s_a in [(0.0, 3.0, int(base_alpha * 0.25)), (1.0, 2.0, int(base_alpha * 0.45)), (2.0, 1.0, base_alpha)]:
+                s_rect = QRectF(sx + s_inset, sy + s_dy, eff_sz - s_inset * 2.0, eff_sz - s_inset * 2.0)
+                s_path = create_squircle_path(s_rect, eff_sz * 0.22)
+                painter.fillPath(s_path, QColor(15, 23, 42, s_a) if is_light else QColor(0, 0, 0, s_a))
 
-        # Smart Badges: Vector Two-Tone Admin Shield Badge
-        if getattr(self, "show_admin_badge", True) and _is_admin_target(path_str):
-            eff_w = draw_w * self.scale_factor
-            eff_h = draw_h * self.scale_factor
-            shield_sz = 14.0
-            bx = cx + eff_w / 2.0 - shield_sz + 1.5
-            by = cy + eff_h / 2.0 - shield_sz + 1.5
-            _paint_admin_shield(painter, QRectF(bx, by, shield_sz, shield_sz))
+            if self._cached_pixmap is None or self._cached_pixmap.isNull():
+                custom_icon = self.item_data.get("custom_icon", "")
+                self._cached_pixmap = get_app_icon_pixmap(path_str, name, target_size=128, custom_icon_path=custom_icon)
+            pix = self._cached_pixmap
+            draw_w = draw_h = base_icon_sz
+            if pix and not pix.isNull():
+                pw, ph = float(pix.width()), float(pix.height())
+                if pw > 0 and ph > 0:
+                    ratio = min(base_icon_sz / pw, base_icon_sz / ph)
+                    draw_w = pw * ratio
+                    draw_h = ph * ratio
+                painter.save()
+                painter.translate(cx, cy)
+                painter.scale(self.scale_factor, self.scale_factor)
+                painter.drawPixmap(
+                    QRectF(-draw_w / 2.0, -draw_h / 2.0, draw_w, draw_h),
+                    pix,
+                    QRectF(pix.rect()),
+                )
+                painter.restore()
+
+            # Smart Badges: Vector Two-Tone Admin Shield Badge
+            if getattr(self, "show_admin_badge", True) and _is_admin_target(path_str):
+                eff_w = draw_w * self.scale_factor
+                eff_h = draw_h * self.scale_factor
+                shield_sz = 14.0
+                bx = cx + eff_w / 2.0 - shield_sz + 1.5
+                by = cy + eff_h / 2.0 - shield_sz + 1.5
+                _paint_admin_shield(painter, QRectF(bx, by, shield_sz, shield_sz))
 
         # 3. Typography Labeling
         if disp_mode == "large_icon":
@@ -1312,22 +1386,141 @@ class SearchFileBannerWidget(QWidget):
         event.accept()
 
 
+def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    u = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * u)),
+        int(round(c1.green() + (c2.green() - c1.green()) * u)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * u)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * u)),
+    )
+
+
+def _card_glass_colors(theme: str, card_opacity: float) -> Tuple[QColor, QColor, QColor]:
+    op = max(0.05, min(1.0, float(card_opacity)))
+    t_key = (theme or "dark").strip().lower()
+    if t_key == "light":
+        return (
+            QColor(250, 251, 253, int(round(165 * op))),
+            QColor(236, 239, 244, int(round(158 * op))),
+            QColor(15, 23, 42, 24),
+        )
+    if t_key == "oled":
+        return (
+            QColor(18, 19, 23, int(round(162 * op))),
+            QColor(8, 9, 11, int(round(168 * op))),
+            QColor(255, 255, 255, 24),
+        )
+    return (
+        QColor(36, 36, 39, int(round(162 * op))),
+        QColor(28, 28, 31, int(round(168 * op))),
+        QColor(255, 255, 255, 22),
+    )
+
+
+def _drawer_glass_colors(theme: str, op: float = 0.94) -> Tuple[QColor, QColor, QColor]:
+    u = max(0.05, min(1.0, float(op)))
+    t_key = (theme or "dark").strip().lower()
+    if t_key == "light":
+        return (
+            QColor(250, 251, 254, int(246 * u)),
+            QColor(241, 245, 251, int(244 * u)),
+            QColor(15, 23, 42, int(22 * u)),
+        )
+    if t_key == "oled":
+        return (
+            QColor(15, 16, 21, int(248 * u)),
+            QColor(7, 8, 11, int(252 * u)),
+            QColor(255, 255, 255, int(28 * u)),
+        )
+    return (
+        QColor(36, 36, 39, int(204 * u)),
+        QColor(28, 28, 31, int(212 * u)),
+        QColor(255, 255, 255, int(20 * u)),
+    )
+
+
+def _smoothstep(x: float) -> float:
+    u = max(0.0, min(1.0, float(x)))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _spring_open_value(p: float) -> float:
+    """临界阻尼展开曲线 (omega=8.6)：0->0, 1->1，单调无过冲柔和落位。"""
+    u = max(0.0, min(1.0, float(p)))
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    omega = 8.6
+
+    def _raw(x: float) -> float:
+        return 1.0 - math.exp(-omega * x) * (1.0 + omega * x)
+
+    norm = _raw(1.0)
+    return _raw(u) / norm if norm > 1e-6 else u
+
+
+def _spring_close_value(p: float) -> float:
+    """临界阻尼收起曲线 (omega=8.0)：单调无过冲柔和归位。"""
+    u = max(0.0, min(1.0, float(p)))
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    omega = 8.0
+
+    def _raw(x: float) -> float:
+        return 1.0 - math.exp(-omega * x) * (1.0 + omega * x)
+
+    norm = _raw(1.0)
+    return _raw(u) / norm if norm > 1e-6 else u
+
+
 class MorphSheetWidget(QWidget):
     """
     Physical animated sheet container that morphs smoothly from desktop card geometry to expanded view.
     Renders with:
     - Continuous curvature squircle path
-    - Multi-layer ambient radial bloom & liquid acrylic glass
-    - 1px Specular Rim Light on upper arc
-    - Large diffuse drop shadow
+    - Single-layer glass blending from card glass to drawer glass (zero double-layer darkening or fade holes)
+    - Shared-element flying icons interpolated smoothly between desktop slot and drawer grid
     """
     def __init__(self, theme: str = "dark", radius: float = 30.0, parent=None):
         super().__init__(parent)
         self.theme = theme
         self.radius = radius
         self.opacity = 0.98
+        self._anim_mode: bool = False
+        self._content_snapshot: Optional[QPixmap] = None
+        self._card_snapshot: Optional[QPixmap] = None
+        self._content_alpha: float = 0.0
+        self._card_alpha: float = 0.0
+        self._content_margins: Tuple[int, int, int, int] = (12, 12, 12, 16)
+        self._card_glass_opacity: Optional[float] = None
+        self._glass_blend: float = 1.0
+        self._flying_icons: List[Dict[str, Any]] = []
+        self._morph_t: float = 0.0
+        self._sheet_origin_x: float = 0.0
+        self._sheet_origin_y: float = 0.0
+        self._start_card_size: QSizeF = QSizeF()
+        self._is_closing: bool = False
         if parent is None:
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_morph_snapshots(self, content_snap: Optional[QPixmap], card_snap: Optional[QPixmap] = None):
+        self._content_snapshot = content_snap
+        self._card_snapshot = card_snap
+        self._anim_mode = True
+        self.update()
+
+    def clear_morph_snapshots(self):
+        self._anim_mode = False
+        self._content_snapshot = None
+        self._card_snapshot = None
+        self._flying_icons = []
+        self._content_alpha = 0.0
+        self._card_alpha = 0.0
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1345,50 +1538,206 @@ class MorphSheetWidget(QWidget):
         inner_rect = rect.adjusted(1.0, 1.0, -1.0, -1.0)
         inner_path = create_squircle_path(inner_rect, max(1.0, self.radius - 1.0))
 
-        op = max(0.05, min(1.0, float(self.opacity)))
+        # 1. Single-layer continuous glass morph when sourced from a desktop folder card
+        full_rect = QRectF(1.0, 1.0, max(1.0, w - 2.0), max(1.0, h - 2.0))
+        glass_path = create_squircle_path(full_rect, self.radius)
+        if self._anim_mode and self._card_glass_opacity is not None:
+            b = max(0.0, min(1.0, float(self._glass_blend)))
+            pad_anim = 1.0 + 1.0 * b
+            glass_rect = QRectF(pad_anim, pad_anim, max(1.0, w - pad_anim * 2.0), max(1.0, h - pad_anim * 2.0))
+            glass_path = create_squircle_path(glass_rect, self.radius)
+            anim_inner_rect = glass_rect.adjusted(1.0, 1.0, -1.0, -1.0)
+            anim_inner_path = create_squircle_path(anim_inner_rect, max(1.0, self.radius - 1.0))
+            op_end = 0.94
+            c_top, c_bot, c_rim = _card_glass_colors(self.theme, self._card_glass_opacity)
+            d_top, d_bot, d_rim = _drawer_glass_colors(self.theme, op_end)
+            grad = QLinearGradient(0, glass_rect.top(), 0, glass_rect.bottom())
+            grad.setColorAt(0.0, _lerp_color(c_top, d_top, b))
+            if self.theme == "light":
+                d_mid = QColor(246, 248, 252, int(244 * op_end))
+                grad.setColorAt(0.45, _lerp_color(_lerp_color(c_top, c_bot, 0.45), d_mid, b))
+            elif self.theme == "oled":
+                d_mid = QColor(10, 11, 15, int(250 * op_end))
+                grad.setColorAt(0.5, _lerp_color(_lerp_color(c_top, c_bot, 0.5), d_mid, b))
+            grad.setColorAt(1.0, _lerp_color(c_bot, d_bot, b))
+            painter.fillPath(glass_path, grad)
+            if self.theme == "light":
+                ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.72)
+                ambient.setColorAt(0.0, QColor(255, 255, 255, int(90 * op_end * b)))
+                ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(glass_path, ambient)
+                painter.strokePath(glass_path, QPen(_lerp_color(c_rim, d_rim, b), 1.0))
+                if b > 0.02:
+                    inner_rim = QLinearGradient(0, anim_inner_rect.top(), 0, anim_inner_rect.bottom())
+                    inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(210 * op_end * b)))
+                    inner_rim.setColorAt(1.0, QColor(255, 255, 255, int(75 * op_end * b)))
+                    painter.strokePath(anim_inner_path, QPen(inner_rim, 1.0))
+            elif self.theme == "oled":
+                if b > 0.02:
+                    ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.65)
+                    ambient.setColorAt(0.0, QColor(255, 255, 255, int(12 * op_end * b)))
+                    ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
+                    painter.fillPath(glass_path, ambient)
+                painter.strokePath(glass_path, QPen(_lerp_color(c_rim, d_rim, b), 1.0))
+                if b > 0.02:
+                    inner_rim = QLinearGradient(0, anim_inner_rect.top(), 0, anim_inner_rect.bottom())
+                    inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(28 * op_end * b)))
+                    inner_rim.setColorAt(0.45, QColor(255, 255, 255, 0))
+                    inner_rim.setColorAt(1.0, QColor(0, 0, 0, int(45 * op_end * b)))
+                    painter.strokePath(anim_inner_path, QPen(inner_rim, 1.0))
+            else:
+                painter.strokePath(glass_path, QPen(_lerp_color(c_rim, d_rim, b), 1.0))
+        elif float(self.opacity) > 0.005:
+            op = max(0.05, min(1.0, float(self.opacity)))
+            grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
+            if self.theme == "light":
+                grad.setColorAt(0.0, QColor(250, 251, 254, int(246 * op)))
+                grad.setColorAt(0.45, QColor(246, 248, 252, int(244 * op)))
+                grad.setColorAt(1.0, QColor(241, 245, 251, int(244 * op)))
+                painter.fillPath(path, grad)
 
-        # 1. Refined frosted glass sheet fill (dark / oled / light)
-        grad = QLinearGradient(0, rect.top(), 0, rect.bottom())
-        if self.theme == "light":
-            grad.setColorAt(0.0, QColor(250, 251, 254, int(246 * op)))
-            grad.setColorAt(0.45, QColor(246, 248, 252, int(244 * op)))
-            grad.setColorAt(1.0, QColor(241, 245, 251, int(244 * op)))
-            painter.fillPath(path, grad)
+                ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.72)
+                ambient.setColorAt(0.0, QColor(255, 255, 255, int(90 * op)))
+                ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(path, ambient)
 
-            ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.72)
-            ambient.setColorAt(0.0, QColor(255, 255, 255, int(90 * op)))
-            ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillPath(path, ambient)
+                # Dual specular rim: crisp outer hairline + soft inner white highlight
+                painter.strokePath(path, QPen(QColor(15, 23, 42, int(22 * op)), 1.0))
+                inner_rim = QLinearGradient(0, inner_rect.top(), 0, inner_rect.bottom())
+                inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(210 * op)))
+                inner_rim.setColorAt(1.0, QColor(255, 255, 255, int(75 * op)))
+                painter.strokePath(inner_path, QPen(inner_rim, 1.0))
+            elif self.theme == "oled":
+                grad.setColorAt(0.0, QColor(15, 16, 21, int(248 * op)))
+                grad.setColorAt(0.5, QColor(10, 11, 15, int(250 * op)))
+                grad.setColorAt(1.0, QColor(7, 8, 11, int(252 * op)))
+                painter.fillPath(path, grad)
 
-            # Dual specular rim: crisp outer hairline + soft inner white highlight
-            painter.strokePath(path, QPen(QColor(15, 23, 42, int(22 * op)), 1.0))
-            inner_rim = QLinearGradient(0, inner_rect.top(), 0, inner_rect.bottom())
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(210 * op)))
-            inner_rim.setColorAt(1.0, QColor(255, 255, 255, int(75 * op)))
-            painter.strokePath(inner_path, QPen(inner_rim, 1.0))
-        elif self.theme == "oled":
-            grad.setColorAt(0.0, QColor(15, 16, 21, int(248 * op)))
-            grad.setColorAt(0.5, QColor(10, 11, 15, int(250 * op)))
-            grad.setColorAt(1.0, QColor(7, 8, 11, int(252 * op)))
-            painter.fillPath(path, grad)
+                ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.65)
+                ambient.setColorAt(0.0, QColor(255, 255, 255, int(12 * op)))
+                ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillPath(path, ambient)
 
-            ambient = QRadialGradient(w * 0.5, 0.0, max(w, h) * 0.65)
-            ambient.setColorAt(0.0, QColor(255, 255, 255, int(12 * op)))
-            ambient.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillPath(path, ambient)
+                painter.strokePath(path, QPen(QColor(255, 255, 255, int(28 * op)), 1.0))
+                inner_rim = QLinearGradient(0, inner_rect.top(), 0, inner_rect.bottom())
+                inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(28 * op)))
+                inner_rim.setColorAt(0.45, QColor(255, 255, 255, 0))
+                inner_rim.setColorAt(1.0, QColor(0, 0, 0, int(45 * op)))
+                painter.strokePath(inner_path, QPen(inner_rim, 1.0))
+            else:
+                # 与桌面卡片同源的温润石墨半透明磨砂，消除展开前后的材质割裂
+                grad.setColorAt(0.0, QColor(36, 36, 39, int(204 * op)))
+                grad.setColorAt(1.0, QColor(28, 28, 31, int(212 * op)))
+                painter.fillPath(path, grad)
+                painter.strokePath(path, QPen(QColor(255, 255, 255, int(20 * op)), 1.0))
 
-            painter.strokePath(path, QPen(QColor(255, 255, 255, int(28 * op)), 1.0))
-            inner_rim = QLinearGradient(0, inner_rect.top(), 0, inner_rect.bottom())
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, int(28 * op)))
-            inner_rim.setColorAt(0.45, QColor(255, 255, 255, 0))
-            inner_rim.setColorAt(1.0, QColor(0, 0, 0, int(45 * op)))
-            painter.strokePath(inner_path, QPen(inner_rim, 1.0))
-        else:
-            # 与桌面卡片同源的温润石墨半透明磨砂，消除展开前后的材质割裂
-            grad.setColorAt(0.0, QColor(36, 36, 39, int(204 * op)))
-            grad.setColorAt(1.0, QColor(28, 28, 31, int(212 * op)))
-            painter.fillPath(path, grad)
-            painter.strokePath(path, QPen(QColor(255, 255, 255, int(20 * op)), 1.0))
+        # 2. Frozen snapshot morphing & shared-element flying icons
+        if self._anim_mode:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+            # 2a. Card non-shared chrome (labels, cluster plate/+N, pagination dots)
+            # 1:1 居中锚定原始小卡片尺寸（仅 1.0->1.04 极微跟随），绝不随容器拉伸变形
+            if self._card_snapshot is not None and not self._card_snapshot.isNull() and self._card_alpha > 0.01:
+                u_card = max(0.0, min(1.0, float(self._morph_t)))
+                if self._start_card_size.width() > 1.0 and self._start_card_size.height() > 1.0:
+                    cw0 = float(self._start_card_size.width())
+                    ch0 = float(self._start_card_size.height())
+                else:
+                    csz = self._card_snapshot.deviceIndependentSize()
+                    cw0 = max(1.0, float(csz.width()))
+                    ch0 = max(1.0, float(csz.height()))
+                card_scale = 1.0 + 0.04 * u_card
+                cdw = cw0 * card_scale
+                cdh = ch0 * card_scale
+                cdx = (w - cdw) / 2.0
+                cdy = (h - cdh) / 2.0
+                outer_rect = QRectF(0.0, 0.0, w, h)
+                outer_path = create_squircle_path(outer_rect, self.radius)
+                painter.save()
+                painter.setClipPath(glass_path if self._card_glass_opacity is not None else outer_path)
+                painter.setOpacity(max(0.0, min(1.0, float(self._card_alpha))))
+                painter.drawPixmap(
+                    QRectF(cdx, cdy, cdw, cdh),
+                    self._card_snapshot,
+                    QRectF(0.0, 0.0, float(self._card_snapshot.width()), float(self._card_snapshot.height())),
+                )
+                painter.restore()
+
+            # 2b. Drawer non-shared content layer (header, tabs, labels, items beyond shared set)
+            # 1:1 锚定目标内边距坐标，纯透明度淡入/淡出，消除半空缩放与飞行图标错位
+            if self._content_snapshot is not None and not self._content_snapshot.isNull() and self._content_alpha > 0.01:
+                painter.save()
+                painter.setClipPath(glass_path if self._card_glass_opacity is not None else path)
+                ml, mt, mr, mb = self._content_margins
+                inner = QRectF(ml, mt, max(1.0, w - ml - mr), max(1.0, h - mt - mb))
+                snap_sz = self._content_snapshot.deviceIndependentSize()
+                sw = max(1.0, float(snap_sz.width()))
+                sh = max(1.0, float(snap_sz.height()))
+                dw = sw
+                dh = sh
+                dx = inner.x()
+                dy = inner.y()
+                painter.setOpacity(max(0.0, min(1.0, float(self._content_alpha))))
+                painter.drawPixmap(
+                    QRectF(dx, dy, dw, dh),
+                    self._content_snapshot,
+                    QRectF(0.0, 0.0, float(self._content_snapshot.width()), float(self._content_snapshot.height())),
+                )
+                painter.restore()
+
+            # 2c. Shared-element icons flying continuously between desktop slot & drawer grid
+            # 带柔和底部接触投影，第 9 格 2x2 聚合 4 图标具备微交错散开/快速收拢节奏
+            if self._flying_icons:
+                u = max(0.0, min(1.0, float(self._morph_t)))
+                ox = float(self._sheet_origin_x)
+                oy = float(self._sheet_origin_y)
+                painter.save()
+                painter.setClipPath(glass_path if self._card_glass_opacity is not None else path)
+                for entry in self._flying_icons:
+                    pix = entry.get("pixmap")
+                    if pix is None or pix.isNull():
+                        continue
+                    mode = entry.get("alpha_mode", "solid")
+                    cluster_idx = int(entry.get("cluster_idx", -1))
+                    if mode == "fade_to_card":
+                        alpha = max(0.0, min(1.0, 1.0 - u * 1.15))
+                        if alpha <= 0.01:
+                            continue
+                        u_icon = u
+                    else:
+                        alpha = 1.0
+                        if cluster_idx >= 0:
+                            if self._is_closing:
+                                u_icon = max(0.0, min(1.0, u * 1.06 - 0.06))
+                            else:
+                                delay = 0.035 + 0.012 * cluster_idx
+                                u_icon = max(0.0, min(1.0, (u - delay) / max(0.01, 1.0 - delay)))
+                        else:
+                            u_icon = u
+                    sr: QRectF = entry["src_rect"]
+                    dr: QRectF = entry["dst_rect"]
+                    rx = sr.x() + (dr.x() - sr.x()) * u_icon - ox
+                    ry = sr.y() + (dr.y() - sr.y()) * u_icon - oy
+                    rw = max(1.0, sr.width() + (dr.width() - sr.width()) * u_icon)
+                    rh = max(1.0, sr.height() + (dr.height() - sr.height()) * u_icon)
+                    if u_icon > 0.05:
+                        sh_alpha = int(18 * min(1.0, u_icon) * alpha)
+                        if sh_alpha > 0:
+                            sh_dy = 1.5 + 1.5 * u_icon
+                            sh_rect = QRectF(rx, ry + sh_dy, rw, rh)
+                            sh_path = create_squircle_path(sh_rect, min(rw, rh) * 0.22)
+                            painter.setOpacity(1.0)
+                            painter.fillPath(sh_path, QColor(0, 0, 0, sh_alpha))
+                    painter.setOpacity(alpha)
+                    painter.drawPixmap(
+                        QRectF(rx, ry, rw, rh),
+                        pix,
+                        QRectF(pix.rect()),
+                    )
+                painter.restore()
+
+            painter.restore()
 
         painter.end()
 
@@ -1791,6 +2140,7 @@ class HeroExpandedFolderOverlay(QWidget):
     request_tidy_desktop = Signal()
     request_set_open_mode = Signal(str)
     request_open_settings = Signal(int)
+    about_to_close = Signal()
     closed = Signal()
 
     def __init__(
@@ -1805,6 +2155,9 @@ class HeroExpandedFolderOverlay(QWidget):
         open_mode: str = "double",
         open_app_mode: str = "double",
         config_manager: Optional[Any] = None,
+        start_snapshot: Optional[QPixmap] = None,
+        start_icon_sources: Optional[List[Dict[str, Any]]] = None,
+        start_card_opacity: Optional[float] = None,
         parent=None
     ):
         super().__init__(parent)
@@ -1812,6 +2165,12 @@ class HeroExpandedFolderOverlay(QWidget):
         self.folder_name = folder_name
         self.open_mode = open_mode
         self.open_app_mode = open_app_mode
+        self._start_card_snapshot: Optional[QPixmap] = start_snapshot
+        self._start_card_opacity: Optional[float] = float(start_card_opacity) if start_card_opacity is not None else None
+        self._open_grace_until: float = 0.0
+        self._grace_reactivate_tried: bool = False
+        self._pending_focus_search: bool = False
+        self._local_start_icons: List[Dict[str, Any]] = []
         real_items = [it for it in items if it and (it.get("path") or it.get("name"))]
         self.items = real_items
         self.active_subgroup = "全部"
@@ -1923,20 +2282,57 @@ class HeroExpandedFolderOverlay(QWidget):
 
         # Morph sheet container widget
         self.sheet = MorphSheetWidget(theme=theme, radius=self.start_radius, parent=self)
+        self.sheet._card_glass_opacity = self._start_card_opacity
+        self.sheet._start_card_size = QSizeF(self.local_start_rect.size())
         self.sheet.setAcceptDrops(True)
         self.sheet.setGeometry(self.local_start_rect)
 
-        # Content container inside sheet (with opacity effect for fluid bloom)
+        # Convert desktop slot icon source rects from global coords to overlay local coords
+        if start_icon_sources:
+            sx_off = float(self.screen_geo.x())
+            sy_off = float(self.screen_geo.y())
+            for entry in start_icon_sources:
+                pix = entry.get("pixmap")
+                g_rect = entry.get("global_rect")
+                if pix is None or pix.isNull() or g_rect is None:
+                    continue
+                self._local_start_icons.append({
+                    "key": entry.get("key") or "",
+                    "pixmap": pix,
+                    "local_rect": QRectF(
+                        float(g_rect.x()) - sx_off,
+                        float(g_rect.y()) - sy_off,
+                        float(g_rect.width()),
+                        float(g_rect.height()),
+                    ),
+                    "is_cluster": bool(entry.get("is_cluster", False)),
+                    "cluster_idx": int(entry.get("cluster_idx", -1)),
+                })
+
+        # Content container inside sheet (never attach QGraphicsOpacityEffect directly
+        # to avoid software offscreen buffer reallocation during animations)
         self.content_container = QWidget(self.sheet)
-        self.content_opacity_effect = QGraphicsOpacityEffect(self.content_container)
-        self.content_container.setGraphicsEffect(self.content_opacity_effect)
+        self.content_opacity_effect = QGraphicsOpacityEffect(self)
         self.content_opacity_effect.setOpacity(0.0)
         self.content_container.setVisible(False)
 
-        # Animation object
+        # Metadata-only QVariantAnimation (kept for API compatibility; never started directly)
         self.morph_anim = QVariantAnimation(self)
-        self.morph_anim.valueChanged.connect(self._on_morph_tick)
         self._morph_anim_connection = None
+
+        # High-refresh PreciseTimer driver (120Hz/165Hz, zero QVariantAnimation t=0 reset glitch)
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frame_timer.timeout.connect(self._on_frame_tick)
+        self._anim_running: bool = False
+        self._anim_from_t: float = 0.0
+        self._anim_to_t: float = 1.0
+        self._anim_duration_ms: int = 320
+        self._anim_spring_mode: str = "open"
+        self._anim_easing: QEasingCurve = QEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_start_perf: float = 0.0
+        self._anim_first_tick_pending: bool = False
+        self._anim_on_done = None
 
         # Prewarm all icons in L1 in-memory cache before constructing grid widgets
         # Guarantees zero disk I/O during 180ms morphing animation even with 48+ items!
@@ -2215,94 +2611,421 @@ class HeroExpandedFolderOverlay(QWidget):
                 except Exception:
                     pass
 
-    def open_animated(self):
-        """Starts the in-place Hero expansion from local_start_rect to local_target_rect"""
+    def _frame_interval_ms(self) -> int:
+        # 稳定收敛为 10ms (~100Hz)，避免 6ms 高频全屏 UpdateLayeredWindow 在 DWM 中积压丢帧
+        return 10
+
+    def _stop_frame_driver(self):
+        self._anim_running = False
+        self._anim_first_tick_pending = False
+        self._anim_on_done = None
+        if hasattr(self, "_frame_timer") and self._frame_timer is not None and self._frame_timer.isActive():
+            self._frame_timer.stop()
+
+    def _start_frame_driver(
+        self,
+        from_t: float,
+        to_t: float,
+        duration_ms: int,
+        easing_type: QEasingCurve.Type,
+        on_done,
+        spring_mode: Optional[str] = None,
+    ):
+        self._stop_frame_driver()
+        dur = max(1, int(duration_ms))
+        self._anim_from_t = float(from_t)
+        self._anim_to_t = float(to_t)
+        self._anim_duration_ms = dur
+        self._anim_spring_mode = spring_mode if spring_mode in ("open", "close") else ("open" if to_t >= from_t else "close")
+        self._anim_easing = QEasingCurve(easing_type)
+        self._anim_on_done = on_done
+        self._anim_running = True
+        self._anim_start_perf = time.perf_counter()
+        self._anim_first_tick_pending = True
+        self.morph_anim.setDuration(dur)
+        self.morph_anim.setEasingCurve(easing_type)
+        self._frame_timer.setInterval(self._frame_interval_ms())
+        self._frame_timer.start()
+
+    def _on_frame_tick(self):
+        if not getattr(self, "_anim_running", False):
+            if hasattr(self, "_frame_timer") and self._frame_timer is not None:
+                self._frame_timer.stop()
+            return
+        now_perf = time.perf_counter()
+        elapsed_ms = (now_perf - self._anim_start_perf) * 1000.0
+        if getattr(self, "_anim_first_tick_pending", False):
+            self._anim_first_tick_pending = False
+            if elapsed_ms > 18.0:
+                self._anim_start_perf = now_perf - 0.010
+                elapsed_ms = 10.0
+        p = min(1.0, max(0.0, elapsed_ms / max(1.0, float(self._anim_duration_ms))))
+        mode = getattr(self, "_anim_spring_mode", "")
+        if mode == "open":
+            e = _spring_open_value(p)
+        elif mode == "close":
+            e = _spring_close_value(p)
+        else:
+            e = float(self._anim_easing.valueForProgress(p))
+        t = self._anim_from_t + (self._anim_to_t - self._anim_from_t) * e
+        self._on_morph_tick(t)
+        if p >= 1.0:
+            cb = self._anim_on_done
+            self._stop_frame_driver()
+            if cb is not None:
+                cb()
+
+    def _activate_content_layout(self, for_closing: bool = False):
+        """确保 content_container 按目标尺寸完成布局激活，返回 (was_visible, old_sheet_geo, cw, ch)。"""
+        cc = self.content_container
+        ml, mt, mr, mb = self.sheet._content_margins
+        was_visible = cc.isVisible()
+        old_sheet_geo = self.sheet.geometry()
+        if was_visible and cc.width() > 4 and cc.height() > 4:
+            cw, ch = cc.width(), cc.height()
+            if cc.layout() is not None:
+                cc.layout().activate()
+            if getattr(self, "grid_layout", None) is not None:
+                self.grid_layout.activate()
+        else:
+            cw = max(1, self.local_target_rect.width() - ml - mr)
+            ch = max(1, self.local_target_rect.height() - mt - mb)
+            self.sheet.setGeometry(self.local_target_rect)
+            if self.sheet.layout() is not None:
+                self.sheet.layout().activate()
+            cc.setGeometry(ml, mt, cw, ch)
+            cc.setVisible(True)
+            if cc.layout() is not None:
+                cc.layout().activate()
+            if getattr(self, "grid_layout", None) is not None:
+                self.grid_layout.activate()
+
+        scroll = getattr(self, "scroll", None)
+        grid_container = getattr(self, "grid_container", None)
+        if scroll is not None and grid_container is not None:
+            vp = scroll.viewport()
+            needs_sync = (not was_visible) or (vp is not None and (
+                vp.width() < scroll.width() - 24
+                or grid_container.width() < vp.width() - 2
+            ))
+            if needs_sync:
+                bar = scroll.verticalScrollBar()
+                saved_scroll_val = bar.value() if bar is not None else 0
+                widgets_to_polish = (self.sheet, cc, scroll, vp, grid_container)
+                for w in widgets_to_polish:
+                    if w is not None:
+                        w.ensurePolished()
+                        QApplication.sendPostedEvents(w, 0)
+                # 两轮收敛：第一轮触发滚动条显隐与 viewport 宽度定型，第二轮让 grid_container 与 grid_layout 按最终宽度落位
+                for _ in range(2):
+                    QApplication.sendEvent(scroll, QResizeEvent(scroll.size(), QSize()))
+                    if vp is not None:
+                        QApplication.sendEvent(vp, QResizeEvent(vp.size(), QSize()))
+                    QApplication.sendEvent(grid_container, QResizeEvent(grid_container.size(), QSize()))
+                    if getattr(self, "grid_layout", None) is not None:
+                        self.grid_layout.invalidate()
+                        self.grid_layout.activate()
+                    for w in (scroll, vp, grid_container):
+                        if w is not None:
+                            QApplication.sendPostedEvents(w, 0)
+                if bar is not None and for_closing and saved_scroll_val > 0:
+                    bar.setValue(min(saved_scroll_val, bar.maximum()))
+        return was_visible, old_sheet_geo, cw, ch
+
+    def _build_shared_icon_pairs(self, for_closing: bool = False) -> Tuple[List[Dict[str, Any]], set]:
+        """在已激活布局的 content_container 下将桌面卡片图标与抽屉网格图标逐一配对。"""
+        pairs: List[Dict[str, Any]] = []
+        paired_widgets = set()
+        if not self._local_start_icons:
+            return pairs, paired_widgets
+
+        sheet_base = self.sheet.geometry().topLeft()
+        vp = self.scroll.viewport() if hasattr(self, "scroll") and self.scroll is not None else None
+        cc = getattr(self, "content_container", None)
+        if vp is not None:
+            # 始终取 viewport 与 scroll/content 可用宽高的较大值（未 show 或刚 layout 时 viewport 偶发滞后）
+            vp_w = max(vp.width(), self.scroll.width() - 6, (cc.width() - 36) if cc else 0)
+            vp_h = max(vp.height(), self.scroll.height() - 4, (cc.height() - 80) if (cc and not for_closing) else 0)
+            vp_rect = QRectF(0.0, 0.0, max(1.0, float(vp_w)), max(1.0, float(vp_h)))
+        else:
+            vp_rect = QRectF()
+
+        available_by_key: Dict[str, List[MobileExpandedItemWidget]] = {}
+        for w in self.item_widgets:
+            if not isinstance(w, MobileExpandedItemWidget) or w.isHidden():
+                continue
+            k = _morph_item_key(w.item_data)
+            if not k:
+                continue
+            available_by_key.setdefault(k, []).append(w)
+
+        target_center = QRectF(self.local_target_rect).center()
+        used_widgets = set()
+        for src in self._local_start_icons:
+            k = src.get("key") or ""
+            pix = src.get("pixmap")
+            src_rect: QRectF = src["local_rect"]
+            if not k or pix is None or pix.isNull():
+                continue
+            candidates = available_by_key.get(k) or []
+            matched = None
+            for cand in candidates:
+                if id(cand) not in used_widgets:
+                    matched = cand
+                    break
+
+            if matched is not None:
+                local_icon_r = matched.get_icon_local_rect()
+                in_view = True
+                if vp is not None and vp_rect.height() > 1.0 and vp_rect.width() > 1.0:
+                    w_vp_pt = matched.mapTo(vp, QPoint(0, 0))
+                    w_vp_rect = QRectF(
+                        float(w_vp_pt.x()) + local_icon_r.x(),
+                        float(w_vp_pt.y()) + local_icon_r.y(),
+                        local_icon_r.width(),
+                        local_icon_r.height(),
+                    )
+                    in_view = vp_rect.intersects(w_vp_rect)
+                if in_view:
+                    used_widgets.add(id(matched))
+                    paired_widgets.add(matched)
+                    w_sheet_pt = matched.mapTo(self.sheet, QPoint(0, 0))
+                    dst_rect = QRectF(
+                        float(sheet_base.x() + w_sheet_pt.x()) + local_icon_r.x(),
+                        float(sheet_base.y() + w_sheet_pt.y()) + local_icon_r.y(),
+                        local_icon_r.width(),
+                        local_icon_r.height(),
+                    )
+                    pairs.append({
+                        "key": k,
+                        "pixmap": pix,
+                        "src_rect": src_rect,
+                        "dst_rect": dst_rect,
+                        "alpha_mode": "solid",
+                        "cluster_idx": int(src.get("cluster_idx", -1)),
+                    })
+                    continue
+
+            if for_closing:
+                # 图标被滚动出视口或筛选隐藏时，收起阶段从抽屉对应方向柔和淡入并飞回小卡片槽位
+                sc = src_rect.center()
+                dx = (sc.x() - target_center.x()) * 0.35
+                dy = (sc.y() - target_center.y()) * 0.35
+                tw = max(src_rect.width(), 44.0)
+                th = max(src_rect.height(), 44.0)
+                dst_rect = QRectF(target_center.x() + dx - tw / 2.0, target_center.y() + dy - th / 2.0, tw, th)
+                pairs.append({
+                    "key": k,
+                    "pixmap": pix,
+                    "src_rect": src_rect,
+                    "dst_rect": dst_rect,
+                    "alpha_mode": "fade_to_card",
+                    "cluster_idx": int(src.get("cluster_idx", -1)),
+                })
+        return pairs, paired_widgets
+
+    def _capture_content_snapshot(self, paired_widgets: Optional[set] = None, already_laid_out: bool = False) -> Optional[QPixmap]:
+        """渲染纯内容子控件层到 DPR 对齐的透明 QPixmap，严禁 grab() 避免底板双重叠加。"""
+        cc = getattr(self, "content_container", None)
+        if cc is None:
+            return None
+        was_visible = cc.isVisible()
+        old_sheet_geo = self.sheet.geometry()
+        suppressed = []
+        try:
+            if already_laid_out:
+                cw = max(1, cc.width())
+                ch = max(1, cc.height())
+            else:
+                was_visible, old_sheet_geo, cw, ch = self._activate_content_layout()
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            phys_w = max(1, int(round(cw * dpr)))
+            phys_h = max(1, int(round(ch * dpr)))
+            pm = QPixmap(phys_w, phys_h)
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            if paired_widgets:
+                for pw in paired_widgets:
+                    try:
+                        pw._suppress_icon_paint = True
+                        suppressed.append(pw)
+                    except Exception:
+                        pass
+            cc.render(pm, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        except Exception:
+            return None
+        finally:
+            for pw in suppressed:
+                try:
+                    pw._suppress_icon_paint = False
+                except Exception:
+                    pass
+            if not already_laid_out and not was_visible:
+                cc.setVisible(False)
+                self.sheet.setGeometry(old_sheet_geo)
+        return pm if not pm.isNull() else None
+
+    def prepare_open(self):
+        """准备第 0 帧：完成共享图标配对与非共享内容快照抓取，停在桌面卡片完全一致的起始态。"""
         self.is_closing = False
         self._already_closed = False
-        if not self.content_container.graphicsEffect():
-            self.content_opacity_effect = QGraphicsOpacityEffect(self.content_container)
-            self.content_container.setGraphicsEffect(self.content_opacity_effect)
-        self.content_opacity_effect.setOpacity(0.0)
-        self.content_container.setVisible(False)
-
+        self._open_grace_until = time.monotonic() + 0.32
+        self._grace_reactivate_tried = False
+        self._stop_frame_driver()
         self.morph_anim.stop()
-        self._connect_morph_finished(self._on_opened)
 
-        self.morph_anim.setStartValue(0.0)
-        self.morph_anim.setEndValue(1.0)
-        self.morph_anim.setDuration(260)
-        self.morph_anim.setEasingCurve(QEasingCurve.Type.OutQuint)
-        self.morph_anim.start()
+        cc = self.content_container
+        was_visible = cc.isVisible()
+        old_sheet_geo = self.sheet.geometry()
+        pairs: List[Dict[str, Any]] = []
+        content_snap: Optional[QPixmap] = None
+        try:
+            was_visible, old_sheet_geo, _cw, _ch = self._activate_content_layout(for_closing=False)
+            pairs, paired_widgets = self._build_shared_icon_pairs(for_closing=False)
+            content_snap = self._capture_content_snapshot(paired_widgets=paired_widgets, already_laid_out=True)
+        finally:
+            if not was_visible:
+                cc.setVisible(False)
+                self.sheet.setGeometry(old_sheet_geo)
+
+        cc.setVisible(False)
+        if cc.graphicsEffect() is not None:
+            cc.setGraphicsEffect(None)
+        self.sheet.setGeometry(self.local_start_rect)
+        self.sheet._start_card_size = QSizeF(self.local_start_rect.size())
+        self.sheet._is_closing = False
+        self.sheet._flying_icons = pairs
+        self.sheet.set_morph_snapshots(content_snap, self._start_card_snapshot)
+        self.content_opacity_effect.setOpacity(0.0)
+        self.morph_anim.setDuration(320)
+        self.morph_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._on_morph_tick(0.0)
+
+    def start_open_animation(self):
+        """在窗口完成 show() 并上屏第 0 帧后正式启动高刷展开计时，消除首帧被 show() 吞噬。"""
+        if getattr(self, "is_closing", False) or getattr(self, "_already_closed", False):
+            return
+        self._open_grace_until = time.monotonic() + 0.32
+        self._start_frame_driver(0.0, 1.0, 320, QEasingCurve.Type.OutCubic, self._on_opened, spring_mode="open")
+
+    def open_animated(self):
+        """Starts the in-place Hero expansion using shared-element flying icons & single-layer glass morph."""
+        self.prepare_open()
+        self.start_open_animation()
         self.update()
 
     def _on_opened(self):
         self._disconnect_morph_finished()
+        self._stop_frame_driver()
         if not self.is_closing:
-            # Remove graphics effect once fully opened so QScrollArea renders crisply without buffer caching ghosts!
+            if hasattr(self, "morph_anim") and self.morph_anim is not None:
+                self.morph_anim.stop()
+            self.morph_progress = 1.0
+            self.sheet.clear_morph_snapshots()
+            self.sheet.setGeometry(self.local_target_rect)
+            self.sheet.opacity = 0.94
+            self.sheet._glass_blend = 1.0
             self.content_container.setVisible(True)
-            self.content_container.setGraphicsEffect(None)
+            if self.content_container.graphicsEffect() is not None:
+                self.content_container.setGraphicsEffect(None)
+            self.content_opacity_effect.setOpacity(1.0)
+            if getattr(self, "_pending_focus_search", False):
+                self._pending_focus_search = False
+                if hasattr(self, "search_input") and not self.search_input.isHidden():
+                    self.search_input.setFocus()
+            self.sheet.update()
             self.update()
 
     def collapse_and_close(self, on_finished=None):
-        """Collapses smoothly back into the desktop card geometry before closing"""
+        """Collapses smoothly back into the desktop card geometry with shared icons flying back."""
         if getattr(self, "is_closing", False):
             return
         self.is_closing = True
+        self._pending_focus_search = False
         self._finish_callback = on_finished
         if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer:
             self._search_debounce_timer.stop()
+        self._stop_frame_driver()
         self.morph_anim.stop()
 
-        # Re-attach opacity effect for smooth fade out during collapse
-        if not self.content_container.graphicsEffect():
-            self.content_opacity_effect = QGraphicsOpacityEffect(self.content_container)
-            self.content_container.setGraphicsEffect(self.content_opacity_effect)
-        self.content_opacity_effect.setOpacity(max(0.0, min(1.0, self.morph_progress)))
+        cc = self.content_container
+        if cc.isVisible():
+            self._activate_content_layout(for_closing=True)
+            pairs, paired_widgets = self._build_shared_icon_pairs(for_closing=True)
+            snap = self._capture_content_snapshot(paired_widgets=paired_widgets, already_laid_out=True)
+            cc.setVisible(False)
+            if cc.graphicsEffect() is not None:
+                cc.setGraphicsEffect(None)
+            self.sheet._flying_icons = pairs
+            self.sheet.set_morph_snapshots(snap, self._start_card_snapshot)
+        else:
+            # 展开动画中途打断：复用当前快照与飞行列表，零停顿直接从当前 progress 折返
+            snap = self.sheet._content_snapshot
+            if snap is None:
+                was_v, old_g, _cw, _ch = self._activate_content_layout(for_closing=True)
+                try:
+                    pairs, paired_widgets = self._build_shared_icon_pairs(for_closing=True)
+                    snap = self._capture_content_snapshot(paired_widgets=paired_widgets, already_laid_out=True)
+                    self.sheet._flying_icons = pairs
+                finally:
+                    if not was_v:
+                        cc.setVisible(False)
+                        self.sheet.setGeometry(old_g)
+                self.sheet.set_morph_snapshots(snap, self._start_card_snapshot)
+            else:
+                self.sheet._anim_mode = True
+                if cc.graphicsEffect() is not None:
+                    cc.setGraphicsEffect(None)
+
+        start_t = max(0.0, min(1.0, float(self.morph_progress)))
+        self.content_opacity_effect.setOpacity(start_t)
+        self.sheet._is_closing = True
 
         # If already near origin or zero, finish immediately without hanging
-        if self.morph_progress <= 0.03:
+        if start_t <= 0.03:
             self._on_collapse_finished()
             return
 
-        self._connect_morph_finished(self._on_collapse_finished)
-
-        self.morph_anim.setStartValue(self.morph_progress)
-        self.morph_anim.setEndValue(0.0)
-        self.morph_anim.setDuration(210)
-        self.morph_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.morph_anim.start()
+        dur = 260 if start_t >= 0.95 else max(140, int(round(260 * start_t)))
+        self._start_frame_driver(start_t, 0.0, dur, QEasingCurve.Type.OutQuad, self._on_collapse_finished, spring_mode="close")
+        self._on_morph_tick(start_t)
 
         # Hard safety watchdog: guarantees overlay is never stuck on screen
-        QTimer.singleShot(380, self._ensure_closed)
+        QTimer.singleShot(max(300, dur + 200), self._ensure_closed)
 
     def _on_collapse_finished(self):
         if getattr(self, "_already_closed", False):
             return
         self._already_closed = True
         self._disconnect_morph_finished()
+        self._stop_frame_driver()
+        try:
+            self.about_to_close.emit()
+        except Exception:
+            pass
+        if hasattr(self, "sheet") and self.sheet is not None:
+            self.sheet.clear_morph_snapshots()
+        self._start_card_snapshot = None
+        self._local_start_icons = []
+        self.hide()
         if hasattr(self, "_finish_callback") and self._finish_callback:
             try:
                 self._finish_callback()
             except Exception:
                 pass
         self.close()
-        # Schedule idle working set memory trim 1.2s after closing drawer
-        try:
-            from desktop_layer import trim_process_working_set
-            QTimer.singleShot(1200, trim_process_working_set)
-        except Exception:
-            pass
 
     def _ensure_closed(self):
         if not getattr(self, "_already_closed", False):
             self._on_collapse_finished()
 
-
     def _on_morph_tick(self, val):
-        t = float(val)
-        self.morph_progress = t
+        raw_t = float(val)
+        self.morph_progress = raw_t
+        t = min(1.0, max(0.0, raw_t))
+        geo_t = t
 
-        # Interpolate Sheet Geometry with physical center preservation
+        # Interpolate Sheet Geometry with physical center preservation (zero overshoot)
         sx, sy, sw, sh = self.local_start_rect.x(), self.local_start_rect.y(), self.local_start_rect.width(), self.local_start_rect.height()
         tx, ty, tw, th = self.local_target_rect.x(), self.local_target_rect.y(), self.local_target_rect.width(), self.local_target_rect.height()
 
@@ -2311,44 +3034,51 @@ class HeroExpandedFolderOverlay(QWidget):
         target_cx = tx + tw / 2.0
         target_cy = ty + th / 2.0
 
-        curr_cx = start_cx + (target_cx - start_cx) * t
-        curr_cy = start_cy + (target_cy - start_cy) * t
-        curr_w = sw + (tw - sw) * t
-        curr_h = sh + (th - sh) * t
+        curr_cx = start_cx + (target_cx - start_cx) * geo_t
+        curr_cy = start_cy + (target_cy - start_cy) * geo_t
+        curr_w = sw + (tw - sw) * geo_t
+        curr_h = sh + (th - sh) * geo_t
 
-        cx = int(curr_cx - curr_w / 2.0)
-        cy = int(curr_cy - curr_h / 2.0)
-        cw = int(curr_w)
-        ch = int(curr_h)
-        
-        old_sheet_geo = self.sheet.geometry()
+        cx = int(round(curr_cx - curr_w / 2.0))
+        cy = int(round(curr_cy - curr_h / 2.0))
+        cw = int(round(curr_w))
+        ch = int(round(curr_h))
+
         self.sheet.setGeometry(cx, cy, cw, ch)
 
-        # Interpolate radius
+        # Interpolate radius & shared-element transform params (strictly clamped to [0, 1])
         target_r = 32.0
-        self.sheet.radius = self.start_radius + (target_r - self.start_radius) * min(1.0, max(0.0, t))
+        self.sheet.radius = self.start_radius + (target_r - self.start_radius) * t
+        self.sheet._morph_t = t
+        self.sheet._sheet_origin_x = float(cx)
+        self.sheet._sheet_origin_y = float(cy)
+        self.sheet._glass_blend = t
+        self.sheet._is_closing = bool(self.is_closing)
 
-        # 展开后半程再柔和显现内容（避免缩放初期内部网格重排抖动）；收起前半程先淡出内容
-        if self.content_container.graphicsEffect():
-            if t >= 0.999:
-                c_op = 1.0
-            elif self.is_closing:
-                c_op = min(1.0, max(0.0, (t - 0.28) / 0.72))
-            else:
-                c_op = min(1.0, max(0.0, (t - 0.32) / 0.68)) ** 1.15
-            if c_op <= 0.01:
-                if self.content_container.isVisible():
-                    self.content_container.setVisible(False)
-            else:
-                if not self.content_container.isVisible():
-                    self.content_container.setVisible(True)
-            self.content_opacity_effect.setOpacity(c_op)
+        # 冻结快照形变期间保持 content_container 隐藏（零每帧 relayout 与子控件重绘）
+        if self.content_container.isVisible():
+            self.content_container.setVisible(False)
 
-        # 底板通透度随形变与桌面卡片自然衔接，收起末段无缝融回卡片
+        has_card_snap = self._start_card_snapshot is not None and not self._start_card_snapshot.isNull()
+        if t >= 0.999 and not self.is_closing:
+            c_op = 1.0
+            card_alpha = 0.0
+        elif self.is_closing:
+            c_op = _smoothstep((t - 0.48) / 0.48)
+            card_alpha = _smoothstep((0.22 - t) / 0.22) if has_card_snap else 0.0
+        else:
+            c_op = _smoothstep((t - 0.48) / 0.44)
+            card_alpha = _smoothstep(1.0 - t / 0.18) if has_card_snap else 0.0
+
+        self.sheet._content_alpha = c_op
+        self.sheet._card_alpha = card_alpha
+        self.content_opacity_effect.setOpacity(c_op)
+
+        # 独立无来源抽屉仍保留原透明度淡出逻辑（兼容既有单元测试）；有卡片来源时由单层同源玻璃连续插值接管
         if self.is_closing and t < 0.25:
             self.sheet.opacity = max(0.0, min(0.94, 0.78 * (t / 0.25)))
         else:
-            self.sheet.opacity = 0.78 + 0.16 * max(0.0, min(1.0, t))
+            self.sheet.opacity = 0.78 + 0.16 * t
 
         self.sheet.update()
         self.update()
@@ -2370,6 +3100,44 @@ class HeroExpandedFolderOverlay(QWidget):
                 pass
         super().showEvent(event)
 
+    def _should_ignore_transient_deactivate(self, target_hwnd: int = 0) -> bool:
+        """展开初期宽限窗口内忽略由 WS_EX_NOACTIVATE 桌面卡片引起的同进程/Shell 瞬态焦点交接。"""
+        if time.monotonic() >= getattr(self, "_open_grace_until", 0.0):
+            return False
+        if sys.platform != "win32":
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            check_hwnd = int(target_hwnd or 0) or int(user32.GetForegroundWindow() or 0)
+            ignore = False
+            if check_hwnd == 0:
+                ignore = True
+            else:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(check_hwnd), ctypes.byref(pid))
+                if int(pid.value) == os.getpid():
+                    ignore = True
+                else:
+                    cls_buf = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(wintypes.HWND(check_hwnd), cls_buf, 128)
+                    if cls_buf.value in ("Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32"):
+                        ignore = True
+            if ignore and not getattr(self, "_grace_reactivate_tried", False):
+                self._grace_reactivate_tried = True
+
+                def _reactivate():
+                    try:
+                        if self.isVisible() and not getattr(self, "is_closing", False):
+                            self.raise_()
+                            self.activateWindow()
+                    except Exception:
+                        pass
+
+                QTimer.singleShot(0, _reactivate)
+            return ignore
+        except Exception:
+            return False
+
     def changeEvent(self, event):
         """
         Detects window activation loss (e.g. user Alt+Tabs or switches to another program).
@@ -2378,6 +3146,9 @@ class HeroExpandedFolderOverlay(QWidget):
         if event.type() == QEvent.Type.ActivationChange:
             if not self.isActiveWindow() and getattr(self, "_modal_guard_count", 0) == 0:
                 if not QApplication.activeModalWidget() and not QApplication.activePopupWidget():
+                    if self._should_ignore_transient_deactivate():
+                        super().changeEvent(event)
+                        return
                     self.collapse_and_close()
         super().changeEvent(event)
 
@@ -2393,6 +3164,8 @@ class HeroExpandedFolderOverlay(QWidget):
                 wparam = msg.wParam & 0xFFFF
                 if wparam == 0 and getattr(self, "_modal_guard_count", 0) == 0:  # WA_INACTIVE
                     if not QApplication.activeModalWidget() and not QApplication.activePopupWidget():
+                        if self._should_ignore_transient_deactivate(int(msg.lParam or 0)):
+                            return super().nativeEvent(eventType, message)
                         try:
                             # Immediately strip topmost z-order so it never obscures the switched window
                             ctypes.windll.user32.SetWindowPos(
@@ -2636,8 +3409,8 @@ class HeroExpandedFolderOverlay(QWidget):
 
         p = max(0.0, min(1.0, float(self.morph_progress)))
 
-        # 柔和遮罩随 morph_progress 平滑淡入淡出，彻底消除第 0ms 硬切闪黑
-        scrim_alpha = int(72 * p)
+        # 柔和遮罩随 smoothstep 平滑淡入淡出，彻底消除第 0ms 硬切闪黑
+        scrim_alpha = int(60 * _smoothstep(p))
         painter.fillRect(event.rect(), QColor(0, 0, 0, scrim_alpha))
 
         # 2. Ambient drop shadow around sheet geometry (pure QPainter, 120 FPS, zero QGraphicsEffect lag)
@@ -2651,26 +3424,39 @@ class HeroExpandedFolderOverlay(QWidget):
 
     def closeEvent(self, event):
         self._stop_drag_autoscroll()
+        self._stop_frame_driver()
         if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer:
             self._search_debounce_timer.stop()
         if hasattr(self, "morph_anim") and self.morph_anim:
             self.morph_anim.stop()
         self._disconnect_morph_finished()
+        if hasattr(self, "sheet") and self.sheet is not None:
+            self.sheet.clear_morph_snapshots()
+        self._start_card_snapshot = None
+        self._local_start_icons = []
         self.closed.emit()
         super().closeEvent(event)
 
     def show_search_input(self, focus: bool = True):
-        if not self.search_input.isVisible():
+        if self.search_input.isHidden():
             self.search_input.show()
             self.search_btn.is_active = True
             self.search_btn.update()
-            if self.sheet.height() < 420:
+            in_anim = (
+                getattr(self.sheet, "_anim_mode", False)
+                or getattr(self, "_anim_running", False)
+                or (hasattr(self, "morph_anim") and self.morph_anim.state() == QVariantAnimation.State.Running)
+            )
+            if not in_anim and self.content_container.isVisible() and self.sheet.height() < 420:
                 cur_geo = self.sheet.geometry()
                 new_h = min(480, self.screen_geo.height() - 160)
                 new_y = max(40, cur_geo.center().y() - new_h // 2)
                 self.sheet.setGeometry(cur_geo.x(), new_y, cur_geo.width(), new_h)
         if focus:
-            self.search_input.setFocus()
+            if self.content_container.isVisible():
+                self.search_input.setFocus()
+            else:
+                self._pending_focus_search = True
 
     def toggle_search_input(self):
         if self.search_input.isVisible():
@@ -3321,7 +4107,7 @@ class HeroExpandedFolderOverlay(QWidget):
         curr_open_mode = getattr(self, "open_app_mode", "double")
         open_modes = [
             ("double", "双击打开（推荐）"),
-            ("hybrid", "双层模式（卡片单击 · 抽屉双击）"),
+            ("hybrid", "双层模式（折叠单击 · 展开后双击）"),
             ("single", "单击打开"),
         ]
         for m_k, m_name in open_modes:

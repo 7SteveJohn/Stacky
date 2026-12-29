@@ -28,7 +28,7 @@ def _global_exception_handler(exctype, value, tb):
             continue
         try:
             os.makedirs(log_dir, exist_ok=True)
-            log_file = os.path.join(log_dir, "BigFolderLauncher_crash.log")
+            log_file = os.path.join(log_dir, "Stacky_crash.log")
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Unhandled Exception:\n{err_str}\n")
             break
@@ -130,7 +130,7 @@ if __name__ == "__main__" and _try_fast_ipc_dispatch():
 
 from PySide6.QtCore import Qt, QTimer, QAbstractNativeEventFilter
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QCursor
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 import stacky  # 把 stacky/* 子目录加入 sys.path，保持扁平导入可用
@@ -259,7 +259,7 @@ def send_ipc_command(command: str = "ACTIVATE", timeout_ms: int = 1500, retries:
 
 
 def _terminate_hung_peer_instances() -> int:
-    """Terminates hung older BigFolderLauncher.exe processes (pid != os.getpid()) before mutex takeover."""
+    """Terminates hung older Stacky.exe / BigFolderLauncher.exe processes (pid != os.getpid()) before mutex takeover."""
     if sys.platform != "win32":
         return 0
     try:
@@ -269,7 +269,7 @@ def _terminate_hung_peer_instances() -> int:
         PROCESS_TERMINATE = 0x0001
         PROCESS_SYNCHRONIZE = 0x00100000
         my_pid = os.getpid()
-        target_names = {"bigfolderlauncher.exe"}
+        target_names = {"stacky.exe", "bigfolderlauncher.exe"}
         if getattr(sys, "frozen", False):
             target_names.add(os.path.basename(sys.executable).lower())
 
@@ -476,6 +476,12 @@ def main():
             margin: 4px 6px;
         }
     """)
+    act_update_available = tray_menu.addAction("发现新版本（点击更新）")
+    act_update_available.setVisible(False)
+    act_update_available.triggered.connect(lambda: window_mgr.open_settings_dialog(5))
+    sep_update = tray_menu.addSeparator()
+    sep_update.setVisible(False)
+
     act_summon = tray_menu.addAction("呼出")
     act_summon.triggered.connect(window_mgr.toggle_summon)
 
@@ -531,6 +537,15 @@ def main():
     window_mgr._tray_battery_cb = _update_tray_battery_tooltip
 
     def _refresh_tray_menu_state():
+        has_upd = window_mgr.has_unignored_update()
+        if has_upd and isinstance(window_mgr.latest_update_info, dict):
+            ver = str(window_mgr.latest_update_info.get("latest_version") or "").strip().lstrip("vV")
+            act_update_available.setText(f"发现新版本 v{ver}（点击更新）")
+            act_update_available.setVisible(True)
+            sep_update.setVisible(True)
+        else:
+            act_update_available.setVisible(False)
+            sep_update.setVisible(False)
         act_shelf.setChecked(bool(config_mgr.get_file_shelf_config().get("enabled", True)))
         act_auto.setChecked(bool(config_mgr.get("layout_auto_optimize", False)))
         act_freq.setChecked(bool(config_mgr.get("frequent_first", True)))
@@ -545,6 +560,9 @@ def main():
 
     tray_menu.addSeparator()
 
+    act_check_update = tray_menu.addAction("检查更新")
+    act_check_update.triggered.connect(lambda: window_mgr.open_settings_dialog(5, auto_check_update=True))
+
     act_settings = tray_menu.addAction("设置")
     act_settings.triggered.connect(lambda: window_mgr.open_settings_dialog(0))
 
@@ -553,9 +571,75 @@ def main():
     act_exit = tray_menu.addAction("退出")
     act_exit.triggered.connect(app.quit)
 
+    def _popup_tray_menu():
+        _refresh_tray_menu_state()
+        pos = QCursor.pos()
+        tray_menu.activateWindow()
+        tray_menu.popup(pos)
+
+    def _on_tray_activated(reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            QTimer.singleShot(0, _popup_tray_menu)
+        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            QTimer.singleShot(0, lambda: window_mgr.open_settings_dialog(0))
+
     tray.setContextMenu(tray_menu)
-    tray.activated.connect(lambda reason: window_mgr.toggle_summon() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    tray.activated.connect(_on_tray_activated)
+    tray.messageClicked.connect(lambda: window_mgr.open_settings_dialog(5))
     tray.show()
+
+    # 应用内更新检查回调与启动静默检查（遵循 24 小时节流与同版本仅通知一次）
+    def _on_update_check_finished(result: dict):
+        if not isinstance(result, dict):
+            return
+        if result.get("ok"):
+            upd_cfg = config_mgr.get_update_settings()
+            upd_cfg["last_check_ts"] = time.time()
+            config_mgr.set_update_settings(upd_cfg)
+            window_mgr.set_latest_update_info(result)
+            _refresh_tray_menu_state()
+            latest_ver = str(result.get("latest_version") or "").strip().lstrip("vV")
+            ignored_ver = str(upd_cfg.get("ignored_version") or "").strip().lstrip("vV")
+            notified_ver = str(upd_cfg.get("notified_version") or "").strip().lstrip("vV")
+            if (
+                result.get("has_update")
+                and latest_ver
+                and latest_ver != ignored_ver
+                and latest_ver != notified_ver
+            ):
+                upd_cfg["notified_version"] = latest_ver
+                config_mgr.set_update_settings(upd_cfg)
+                try:
+                    tray.showMessage(
+                        "Stacky 发现新版本",
+                        f"v{latest_ver} 已发布，点击前往设置下载更新",
+                        app_brand_icon,
+                        6000,
+                    )
+                except Exception:
+                    pass
+
+    try:
+        from update_service import get_update_service
+        upd_svc = get_update_service()
+        upd_svc.check_finished.connect(_on_update_check_finished, Qt.ConnectionType.QueuedConnection)
+    except Exception:
+        upd_svc = None
+
+    if app.platformName() != "offscreen" and upd_svc is not None:
+        def _maybe_auto_check_update():
+            try:
+                upd_cfg = config_mgr.get_update_settings()
+                if not upd_cfg.get("auto_check", True):
+                    return
+                interval_sec = max(3600.0, float(upd_cfg.get("check_interval_hours", 24)) * 3600.0)
+                last_ts = float(upd_cfg.get("last_check_ts", 0.0) or 0.0)
+                if time.time() - last_ts >= interval_sec:
+                    window_mgr.check_for_updates_async(manual=False)
+            except Exception:
+                pass
+
+        QTimer.singleShot(8000, _maybe_auto_check_update)
 
     # Retain strong global references to prevent garbage collection
     app._tray = tray

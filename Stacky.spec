@@ -40,6 +40,7 @@ a = Analysis(
         'win32gui',
         'win32process',
         'everything_ipc',
+        'update_service',
         'search_utils',
         'file_shelf',
         'web_dialog',
@@ -64,13 +65,14 @@ import os
 pyz = PYZ(a.pure)
 
 version_file = os.path.join('build', 'version_info.txt')
+icon_file = os.path.join('.cache_icons', 'app_icon.ico')
 
 exe = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
-    name='BigFolderLauncher',
+    name='Stacky',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -82,7 +84,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version=version_file if os.path.exists(version_file) else None,
-    icon=['d:/docker/.cache_icons/app_icon.ico'],
+    icon=[icon_file] if os.path.exists(icon_file) else None,
 )
 coll = COLLECT(
     exe,
@@ -91,5 +93,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='BigFolderLauncher',
+    name='Stacky',
 )
